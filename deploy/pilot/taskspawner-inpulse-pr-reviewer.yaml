@@ -5,39 +5,31 @@ metadata:
   namespace: kelos-pilot
   annotations:
     purpose: >-
-      Advisory review + bounded auto-revise for KELOS-AUTHORED PRs on the real
-      inpulse repo. Advisory (NOT gating): posts one ordinary PR comment, never a
-      GitHub check run (the inpulse-github gateway is HMAC-only, no App), so it
-      cannot and must not gate merge. A human still merges. Distinct from the
-      kelos-sandbox reviewer, which DOES gate via an App check run on a throwaway repo.
+      Advisory review + bounded auto-revise for KELOS-AUTHORED PRs on the real inpulse repo. Advisory (NOT gating): posts one ordinary PR comment, never a GitHub check run (the inpulse-github gateway is HMAC-only, no App), so it cannot and must not gate merge. A human still merges. Distinct from the kelos-sandbox reviewer, which DOES gate via an App check run on a throwaway repo.
     anti-churn: >-
-      The revise push re-fires pull_request:synchronize -> re-triggers this spawner.
-      Bounded by kelos-review-attempt-<N> labels (MAX 2 pushes) + SHA-idempotent
-      comment marker. Exhaustion -> needs-human label + a terminal comment, no more pushes.
+      The revise push re-fires pull_request:synchronize -> re-triggers this spawner. Bounded by kelos-review-attempt-<N> labels (MAX 2 pushes) + SHA-idempotent comment marker. Exhaustion -> needs-human label + a terminal comment, no more pushes.
     scope: >-
-      Server-side author=brumschlag filter (excludes other contributors' PRs), then a
-      HARD in-prompt ^kelos/ head-branch gate (the definitive kelos-only scope, since
-      the webhook branch filter is push-only and cannot match a PR head ref).
+      Server-side author=brumschlag filter (excludes other contributors' PRs), then a HARD in-prompt ^kelos/ head-branch gate (the definitive kelos-only scope, since the webhook branch filter is push-only and cannot match a PR head ref).
 spec:
   # LIVE. Enabled 2026-09-15 only AFTER proving on one case: sonnet-46 v1 false-greened
   # #4653 (LGTM on a symptom-not-bug PR); strengthened criteria + opus re-proof correctly
   # returned NEEDS HUMAN on the same PR; then dogfooded on #4663. Set suspend: true to pause.
   suspend: false
   maxConcurrency: 2
-  maxTotalTasks: 25   # lifetime cap; raise when trusted
+  maxTotalTasks: 25 # lifetime cap; raise when trusted
   when:
     githubWebhook:
       repository: accuhealthevelyn/inpulse
       gatewayRef:
         name: inpulse-github
       events:
-      - pull_request
+        - pull_request
       # Each filter ANDs its own fields; multiple filters OR. So: (action in set) AND author.
       filters:
-      - {event: pull_request, action: opened,           author: brumschlag}
-      - {event: pull_request, action: synchronize,      author: brumschlag}
-      - {event: pull_request, action: reopened,         author: brumschlag}
-      - {event: pull_request, action: ready_for_review, author: brumschlag}
+        - {event: pull_request, action: opened, author: brumschlag}
+        - {event: pull_request, action: synchronize, author: brumschlag}
+        - {event: pull_request, action: reopened, author: brumschlag}
+        - {event: pull_request, action: ready_for_review, author: brumschlag}
   taskTemplate:
     metadata:
       labels:
@@ -52,17 +44,17 @@ spec:
       workspaceRef:
         name: inpulse-write
       agentConfigRefs:
-      - name: inpulse-knowledge
+        - name: inpulse-knowledge
     podOverrides:
       activeDeadlineSeconds: 2400
       nodeSelector:
         workload: agents
         kubernetes.io/arch: amd64
       tolerations:
-      - key: workload
-        operator: Equal
-        value: agents
-        effect: NoSchedule
+        - key: workload
+          operator: Equal
+          value: agents
+          effect: NoSchedule
       resources:
         requests:
           cpu: "500m"
@@ -71,25 +63,25 @@ spec:
           cpu: "2"
           memory: 6Gi
       env:
-      - name: ANTHROPIC_BASE_URL
-        value: http://bedrock-gateway.honcho.svc.cluster.local
-      - name: ANTHROPIC_AUTH_TOKEN
-        valueFrom:
-          secretKeyRef:
-            name: honcho-gateway-key
-            key: gateway-api-key
-      - name: GH_REPO
-        value: accuhealthevelyn/inpulse
-      - name: GITHUB_TOKEN
-        valueFrom:
-          secretKeyRef:
-            name: github-token-agent-write
-            key: GITHUB_TOKEN
-      - name: GH_TOKEN
-        valueFrom:
-          secretKeyRef:
-            name: github-token-agent-write
-            key: GITHUB_TOKEN
+        - name: ANTHROPIC_BASE_URL
+          value: http://bedrock-gateway.honcho.svc.cluster.local
+        - name: ANTHROPIC_AUTH_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: honcho-gateway-key
+              key: gateway-api-key
+        - name: GH_REPO
+          value: accuhealthevelyn/inpulse
+        - name: GITHUB_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: github-token-agent-write
+              key: GITHUB_TOKEN
+        - name: GH_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: github-token-agent-write
+              key: GITHUB_TOKEN
     promptTemplate: |
       UNATTENDED EXECUTION: nobody is watching and nobody can answer a question.
       Never claim a verification you did not actually run. Prefer doing nothing to

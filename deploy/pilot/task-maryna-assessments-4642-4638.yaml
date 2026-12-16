@@ -14,12 +14,12 @@ spec:
     name: inpulse-write
   ttlSecondsAfterFinished: 86400
   agentConfigRefs:
-  - name: inpulse-knowledge
+    - name: inpulse-knowledge
   preCommands:
-  # Trust the workspace (merge-safe; must not clobber ~/.claude.json which the AgentConfig also writes).
-  - ["python3","-c","import json,os,pathlib\np=pathlib.Path('/home/claude/.claude.json')\nd={}\nif p.exists():\n    try: d=json.loads(p.read_text() or '{}')\n    except Exception: d={}\nd.setdefault('projects',{}).setdefault('/workspace/repo',{})['hasTrustDialogAccepted']=True\nt=str(p)+'.tmp'\nopen(t,'w').write(json.dumps(d,indent=2))\nos.replace(t,str(p))\nprint('TRUST_OK')"]
-  # npm ci in the FE app root, in a preCommand so it can't hit Claude Code's Bash-tool timeout / auto-background.
-  - ["bash","-c","cd /workspace/repo/src/frontend/inpulse-web && npm ci 2>&1 | tail -20; echo \"NPM_CI_EXIT=${PIPESTATUS[0]}\""]
+    # Trust the workspace (merge-safe; must not clobber ~/.claude.json which the AgentConfig also writes).
+    - ["python3", "-c", "import json,os,pathlib\np=pathlib.Path('/home/claude/.claude.json')\nd={}\nif p.exists():\n    try: d=json.loads(p.read_text() or '{}')\n    except Exception: d={}\nd.setdefault('projects',{}).setdefault('/workspace/repo',{})['hasTrustDialogAccepted']=True\nt=str(p)+'.tmp'\nopen(t,'w').write(json.dumps(d,indent=2))\nos.replace(t,str(p))\nprint('TRUST_OK')"]
+    # npm ci in the FE app root, in a preCommand so it can't hit Claude Code's Bash-tool timeout / auto-background.
+    - ["bash", "-c", "cd /workspace/repo/src/frontend/inpulse-web && npm ci 2>&1 | tail -20; echo \"NPM_CI_EXIT=${PIPESTATUS[0]}\""]
   prompt: |
     You are fixing TWO confirmed frontend bugs in the InPulse web app, both in the SAME
     file, shipped as ONE pull request. You are running UNATTENDED — there is no human to
@@ -83,10 +83,10 @@ spec:
     nodeSelector:
       workload: agents
     tolerations:
-    - key: workload
-      operator: Equal
-      value: agents
-      effect: NoSchedule
+      - key: workload
+        operator: Equal
+        value: agents
+        effect: NoSchedule
     resources:
       requests:
         cpu: "500m"
@@ -95,23 +95,23 @@ spec:
         cpu: "2"
         memory: 6Gi
     env:
-    - name: ANTHROPIC_BASE_URL
-      value: http://bedrock-gateway.honcho.svc.cluster.local
-    - name: ANTHROPIC_AUTH_TOKEN
-      valueFrom:
-        secretKeyRef:
-          name: honcho-gateway-key
-          key: gateway-api-key
-    # Write path: kelos's clone credential is not exposed to gh/git as an env var, so
-    # inject the write token explicitly. Map to BOTH names: gh prefers GH_TOKEN, git's
-    # credential helper reads GITHUB_TOKEN.
-    - name: GITHUB_TOKEN
-      valueFrom:
-        secretKeyRef:
-          name: github-token-agent-write
-          key: GITHUB_TOKEN
-    - name: GH_TOKEN
-      valueFrom:
-        secretKeyRef:
-          name: github-token-agent-write
-          key: GITHUB_TOKEN
+      - name: ANTHROPIC_BASE_URL
+        value: http://bedrock-gateway.honcho.svc.cluster.local
+      - name: ANTHROPIC_AUTH_TOKEN
+        valueFrom:
+          secretKeyRef:
+            name: honcho-gateway-key
+            key: gateway-api-key
+      # Write path: kelos's clone credential is not exposed to gh/git as an env var, so
+      # inject the write token explicitly. Map to BOTH names: gh prefers GH_TOKEN, git's
+      # credential helper reads GITHUB_TOKEN.
+      - name: GITHUB_TOKEN
+        valueFrom:
+          secretKeyRef:
+            name: github-token-agent-write
+            key: GITHUB_TOKEN
+      - name: GH_TOKEN
+        valueFrom:
+          secretKeyRef:
+            name: github-token-agent-write
+            key: GITHUB_TOKEN
