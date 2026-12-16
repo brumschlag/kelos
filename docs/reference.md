@@ -853,6 +853,7 @@ to receive refreshed credentials during long-running work.
 | `spec.when.beads.labels` | Restrict discovery to beads carrying ALL of these labels | No |
 | `spec.when.beads.excludeLabels` | Skip beads carrying ANY of these labels | No |
 | `spec.when.beads.limit` | Cap on how many ready beads one discovery cycle returns. When omitted, the beads CLI default applies (100) | No |
+| `spec.when.beads.claim.actor` | Enables claiming. Just before creating a bead's Task, the spawner claims the bead for this actor name (recorded as its assignee) and pushes the claim to the hub. The Secret in `secretRef` must then allow writes. When `claim` is omitted, discovery is read-only | Yes when `spec.when.beads.claim` is set |
 | `spec.when.beads.pollInterval` | Per-source poll interval (e.g., `"30s"`, `"5m"`). Defaults to `5m` when omitted | No |
 | `spec.when.cron.schedule` | Cron schedule expression (e.g., `"0 * * * *"`) | Yes (when using cron) |
 | `spec.credentials[].name` | Unique name for a credential distributed by this TaskSpawner. The name is recorded in the `kelos.dev/spawner-credential` label on generated Tasks | Yes when `spec.credentials` is set |
@@ -931,11 +932,25 @@ serves several projects, so only beads whose ID carries that prefix are
 considered — a spawner cannot pick up a neighbouring project's work even if no
 label filters are set.
 
-Discovery is read-only — it never claims, labels, or closes a bead, and never
-pushes to the shared hub. Nothing writes back to a bead when its Task finishes,
-so a bead stays ready and would be rediscovered were it not for Task-name
-deduplication. If you want the tracker to reflect progress, have the agent
-itself update the bead as part of its work.
+By default discovery is read-only — it never claims, labels, or closes a bead,
+and never pushes to the shared hub. Nothing writes back to a bead when its Task
+finishes, so a bead stays ready and would be rediscovered were it not for
+Task-name deduplication. Without `claim`, do not set
+`spec.taskTemplate.ttlSecondsAfterFinished` or a `nameTemplate`: a
+garbage-collected Task would let a still-ready bead respawn, and a template
+without `{{.ID}}` collapses every bead onto one Task name.
+
+Set `spec.when.beads.claim.actor` to have the spawner claim each bead
+immediately before it creates the bead's Task. A claim sets the bead's assignee
+to the actor and its status to `in_progress`, which removes it from the ready
+list, so the bead is not rediscovered even after its Task is deleted. The claim
+is pushed to the hub as part of the same step. If another actor already holds the
+bead, or the push fails, no Task is created and the error is recorded on the
+TaskSpawner. Claiming is the only thing the spawner ever writes to the hub.
+The claim is not undone automatically: a bead whose Task fails or is deleted
+stays `in_progress` until something releases it (for example a periodic job that
+lists beads by `--assignee <actor>`). Nothing closes a bead when its PR merges;
+have the agent record the outcome on the bead or add a separate close step.
 
 Two consequences worth planning for:
 
