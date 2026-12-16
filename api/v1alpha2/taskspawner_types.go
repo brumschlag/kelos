@@ -396,6 +396,7 @@ type Jira struct {
 // namespace. The secret must contain a "BEADS_DOLT_PASSWORD" key, and may
 // contain a "BEADS_DOLT_USER" key (defaults to "sync").
 // Discovery is read-only unless claim is set.
+// +kubebuilder:validation:XValidation:rule="!has(self.closeOnMerge) || has(self.claim)",message="closeOnMerge requires claim"
 type Beads struct {
 	// Remote is the Dolt remote URL of the beads hub
 	// (e.g., "https://beads.example.com:50051/beads").
@@ -437,10 +438,48 @@ type Beads struct {
 	// +optional
 	Claim *BeadsClaim `json:"claim,omitempty"`
 
+	// CloseOnMerge makes the spawner close a bead once its Task's pull request
+	// has merged. It requires claim, and only closes beads claimed by
+	// claim.actor. When omitted, the spawner never closes a bead.
+	// +optional
+	CloseOnMerge *BeadsCloseOnMerge `json:"closeOnMerge,omitempty"`
+
 	// PollInterval is how often this source is polled (e.g., "30s", "5m").
 	// When empty, a default of 5m is used.
 	// +optional
 	PollInterval string `json:"pollInterval,omitempty"`
+}
+
+// BeadsCloseOnMerge configures closing a bead when its pull request merges.
+// A bead is closed only when all of these hold: the Task recorded a pull
+// request in Repo, that pull request is merged, its description carries exactly
+// one "Closes-bead: <id>" line naming the Task's bead ("Refs-bead" never
+// closes), the id is well formed and inside the source's prefix, and the bead
+// is currently claimed by claim.actor. The close reason is fixed text plus the
+// pull request number and merge commit.
+type BeadsCloseOnMerge struct {
+	// Repo is the "owner/name" repository whose pull requests may close beads.
+	// Pull requests recorded in any other repository are ignored.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Pattern="^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+	Repo string `json:"repo"`
+
+	// SecretRef references a Secret with a "GITHUB_TOKEN" key that can read pull
+	// requests in Repo.
+	// +kubebuilder:validation:Required
+	SecretRef SecretReference `json:"secretRef"`
+
+	// APIBaseURL is the GitHub API base URL for GitHub Enterprise Server
+	// (e.g., "https://github.example.com/api/v3"). Defaults to github.com.
+	// +optional
+	// +kubebuilder:validation:Pattern="^https?://.+"
+	APIBaseURL string `json:"apiBaseURL,omitempty"`
+
+	// MaxPerCycle caps how many Tasks are examined per discovery cycle.
+	// Defaults to 20.
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	MaxPerCycle *int32 `json:"maxPerCycle,omitempty"`
 }
 
 // BeadsClaim configures claiming a bead as its Task is created. A claimed bead

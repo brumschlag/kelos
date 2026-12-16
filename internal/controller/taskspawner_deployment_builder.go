@@ -217,6 +217,20 @@ func (b *DeploymentBuilder) buildPodParts(ts *kelos.TaskSpawner, workspace *kelo
 	if ts.Spec.When.Beads != nil {
 		beads := ts.Spec.When.Beads
 
+		// Close-on-merge reads pull requests, so the spawner needs a GitHub
+		// token; it is projected only when that feature is configured.
+		if beads.CloseOnMerge != nil {
+			envVars = append(envVars, corev1.EnvVar{
+				Name: "GITHUB_TOKEN",
+				ValueFrom: &corev1.EnvVarSource{
+					SecretKeyRef: &corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: beads.CloseOnMerge.SecretRef.Name},
+						Key:                  "GITHUB_TOKEN",
+					},
+				},
+			})
+		}
+
 		// The beads CLI clones the Dolt remote and auto-starts a local Dolt
 		// server, so it needs a writable working directory and a writable HOME
 		// (it keeps per-user Dolt state under $HOME/.dolt, and the spawner

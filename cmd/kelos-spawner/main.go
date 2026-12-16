@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -513,6 +514,15 @@ func runCycleWithSourceCore(ctx context.Context, cl client.Client, key types.Nam
 
 	tasksCreatedTotal.Add(float64(newTasksCreated))
 
+	// Close beads whose pull request has merged. This runs on every cycle,
+	// independent of whether discovery found anything, and its failures are
+	// reported with the other per-item errors without blocking them.
+	if closer, ok := src.(source.MergeCloser); ok {
+		if err := closeMergedBeads(ctx, cl, &ts, closer, existingTaskMap); err != nil {
+			createErrs = append(createErrs, err)
+		}
+	}
+
 	// Update status in a single batch
 	if err := cl.Get(ctx, key, &ts); err != nil {
 		return fmt.Errorf("re-fetching TaskSpawner for status update: %w", err)
@@ -867,7 +877,7 @@ func buildSourceWithProxy(ctx context.Context, ts *kelos.TaskSpawner, owner, rep
 			claim = &source.BeadsClaim{Actor: beads.Claim.Actor}
 		}
 
-		return &source.BeadsSource{
+		src := &source.BeadsSource{
 			Remote:        beads.Remote,
 			Database:      beads.Database,
 			Prefix:        beads.Prefix,
@@ -876,7 +886,26 @@ func buildSourceWithProxy(ctx context.Context, ts *kelos.TaskSpawner, owner, rep
 			Limit:         limit,
 			Claim:         claim,
 			WorkDir:       workDir,
-		}, nil
+		}
+
+		// Close-on-merge is opt-in and only ever acts on beads this spawner
+		// claimed, so it cannot be enabled without a claim actor.
+		if closeCfg := beads.CloseOnMerge; closeCfg != nil {
+			if beads.Claim == nil || beads.Claim.Actor == "" {
+				return nil, fmt.Errorf("when.beads.closeOnMerge requires when.beads.claim.actor")
+			}
+			maxPerCycle := 0
+			if closeCfg.MaxPerCycle != nil {
+				maxPerCycle = int(*closeCfg.MaxPerCycle)
+			}
+			src.CloseOnMerge = &source.BeadsCloseOnMerge{Repo: closeCfg.Repo, MaxPerCycle: maxPerCycle}
+			src.PullRequests = &source.GitHubPullRequests{
+				BaseURL: closeCfg.APIBaseURL,
+				Token:   tokenResolver,
+				Client:  httpClient,
+			}
+		}
+		return src, nil
 	}
 
 	if ts.Spec.When.Cron != nil {
@@ -958,4 +987,76 @@ func parsePollInterval(s string) time.Duration {
 		return 5 * time.Minute
 	}
 	return d
+}
+
+// beadCloseAnnotation records, on a Task, the final outcome of the close-on-merge
+// check, so a Task whose answer cannot change is not examined again. The value
+// is "<action>: <reason>" and the reason is written by the source from fixed text.
+const beadCloseAnnotation = "kelos.dev/bead-close"
+
+// closeMergedBeads offers each finished, not yet decided Task of a beads-sourced
+// spawner to the source's close-on-merge check, then records terminal outcomes
+// on the Tasks. The bead ID is the part of the Task name after "<spawner>-", the
+// same form taskNameForWorkItem produces, and the pull requests are the "pr:"
+// lines the Task recorded in status.outputs.
+func closeMergedBeads(ctx context.Context, cl client.Client, ts *kelos.TaskSpawner, closer source.MergeCloser, tasks map[string]*kelos.Task) error {
+	log := ctrl.Log.WithName("spawner")
+
+	var eligible []*kelos.Task
+	for _, t := range tasks {
+		if t.Status.Phase != kelos.TaskPhaseSucceeded && t.Status.Phase != kelos.TaskPhaseFailed {
+			continue
+		}
+		if _, decided := t.Annotations[beadCloseAnnotation]; decided {
+			continue
+		}
+		eligible = append(eligible, t)
+	}
+	sort.Slice(eligible, func(i, j int) bool {
+		a, b := eligible[i], eligible[j]
+		if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
+			return a.CreationTimestamp.Before(&b.CreationTimestamp)
+		}
+		return a.Name < b.Name
+	})
+
+	var candidates []source.CloseCandidate
+	byKey := make(map[string]*kelos.Task, len(eligible))
+	for _, t := range eligible {
+		var urls []string
+		for _, o := range t.Status.Outputs {
+			if v, ok := strings.CutPrefix(o, "pr: "); ok {
+				urls = append(urls, strings.TrimSpace(v))
+			}
+		}
+		beadID, _ := strings.CutPrefix(t.Name, ts.Name+"-")
+		candidates = append(candidates, source.CloseCandidate{Key: t.Name, BeadID: beadID, PRURLs: urls})
+		byKey[t.Name] = t
+	}
+
+	var errs []error
+	for _, o := range closer.CloseMerged(ctx, candidates) {
+		if o.Err != nil {
+			log.Error(o.Err, "Closing bead on merge", "task", o.Key, "bead", o.BeadID, "reason", o.Reason)
+			errs = append(errs, fmt.Errorf("bead %s: %s: %w", o.BeadID, o.Reason, o.Err))
+		} else {
+			log.Info("Close-on-merge decision", "task", o.Key, "bead", o.BeadID, "action", o.Action, "reason", o.Reason, "final", o.Terminal)
+		}
+		if !o.Terminal || o.Err != nil {
+			continue
+		}
+		task := byKey[o.Key]
+		if task == nil {
+			continue
+		}
+		patch := client.MergeFrom(task.DeepCopy())
+		if task.Annotations == nil {
+			task.Annotations = map[string]string{}
+		}
+		task.Annotations[beadCloseAnnotation] = o.Action + ": " + o.Reason
+		if err := cl.Patch(ctx, task, patch); err != nil {
+			errs = append(errs, fmt.Errorf("recording close outcome on Task %s: %w", task.Name, err))
+		}
+	}
+	return errors.Join(errs...)
 }

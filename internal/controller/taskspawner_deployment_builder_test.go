@@ -3351,3 +3351,31 @@ func TestDeploymentBuilder_NonBeadsSourceUsesDefaultSpawnerImage(t *testing.T) {
 		t.Error("a non-beads spawner must not get the beads image")
 	}
 }
+
+func TestDeploymentBuilder_BeadsCloseOnMergeProjectsGitHubToken(t *testing.T) {
+	ts := beadsSpawner()
+	env := func() map[string]corev1.EnvVar {
+		deploy := NewDeploymentBuilder().Build(ts, nil, false)
+		m := map[string]corev1.EnvVar{}
+		for _, e := range deploy.Spec.Template.Spec.Containers[0].Env {
+			m[e.Name] = e
+		}
+		return m
+	}
+
+	if _, ok := env()["GITHUB_TOKEN"]; ok {
+		t.Fatal("GITHUB_TOKEN must not be projected unless closeOnMerge is set")
+	}
+
+	ts.Spec.When.Beads.Claim = &kelos.BeadsClaim{Actor: "kelos:example"}
+	ts.Spec.When.Beads.CloseOnMerge = &kelos.BeadsCloseOnMerge{
+		Repo: "example-org/example-repo", SecretRef: kelos.SecretReference{Name: "gh-token"},
+	}
+	e, ok := env()["GITHUB_TOKEN"]
+	if !ok || e.ValueFrom == nil || e.ValueFrom.SecretKeyRef == nil {
+		t.Fatalf("expected GITHUB_TOKEN from a secret, got %+v", e)
+	}
+	if e.ValueFrom.SecretKeyRef.Name != "gh-token" || e.ValueFrom.SecretKeyRef.Key != "GITHUB_TOKEN" {
+		t.Errorf("secret ref = %+v", e.ValueFrom.SecretKeyRef)
+	}
+}

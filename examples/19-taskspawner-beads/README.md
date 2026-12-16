@@ -56,11 +56,20 @@ credentials must allow writes. Without `claim`, discovery is read-only: a bead
 stays ready after its Task finishes, only Task-name deduplication stops a
 respawn, and you should drop `ttlSecondsAfterFinished`.
 
-**Nothing releases or closes a bead for you.** If a claimed bead's Task fails or
+**Closing on merge is opt-in.** With `closeOnMerge` set (as in this example), a
+bead is closed when its Task's pull request is merged, the description has
+exactly one `Closes-bead: <id>` line naming that bead, and the bead is still
+claimed by `claim.actor`. `Refs-bead:` never closes. Pull requests in any
+repository other than `closeOnMerge.repo` are ignored. The token in
+`closeOnMerge.secretRef` (a `GITHUB_TOKEN` key, reusing `github-token-secret.yaml`
+here) only needs to read pull requests. Each decision is logged and the final
+ones are recorded on the Task in the `kelos.dev/bead-close` annotation.
+
+**Nothing releases a failed claim for you.** If a claimed bead's Task fails or
 is deleted, the bead stays `in_progress` under the actor name. List such beads
 with `bd list --status in_progress --assignee <actor>` and release them by hand
-or with your own periodic job. Nothing closes a bead when its PR merges either;
-the `promptTemplate` here asks the agent to record the outcome on the bead.
+or with your own periodic job. Without `closeOnMerge`, nothing closes a bead
+when its PR merges either.
 
 **A completed Task is not retriggered.** Editing a bead after its Task finished
 does not spawn a new one. Delete the Task to rerun it.

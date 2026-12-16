@@ -25,6 +25,16 @@ spec:
       claim:
         actor: "kelos:beads-ready-work"
 
+      # Close a bead when its Task's pull request is merged and its description
+      # carries exactly one "Closes-bead: <id>" line. Only beads claimed by the
+      # actor above are ever closed. Omit this block to leave closing to humans.
+      closeOnMerge:
+        # TODO: Replace with the repository the agent opens pull requests in.
+        repo: your-org/your-repo
+        # Needs a GITHUB_TOKEN key that can read pull requests in that repo.
+        secretRef:
+          name: github-token
+
       # Only beads triage has already looked at, and not ones an agent has
       # already been dispatched for. Scope this narrowly: a shared hub can hold
       # hundreds of ready beads, and each one becomes an agent session.
@@ -66,9 +76,13 @@ spec:
 
       Investigate, make the change, run the tests, and open a PR.
 
-      The bead is already claimed for you. When you are done, record the
-      outcome on the bead itself and push it, so a human can see what
-      happened and close it.
+      The bead is already claimed for you. Put this exact line, once, in the
+      pull request description so the bead is closed when the PR merges:
+
+          Closes-bead: {{.ID}}
+
+      If the change only partly resolves the bead, write "Refs-bead: {{.ID}}"
+      instead, which links the PR without closing the bead.
     # Safe only because `claim` above keeps finished beads out of the ready
     # list. With a read-only source, leave this unset.
     ttlSecondsAfterFinished: 3600
