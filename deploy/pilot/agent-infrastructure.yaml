@@ -1,0 +1,177 @@
+# Durable runtime prerequisites for unattended Inpulse issue work.
+#
+# The App credential is copied at deploy time from the Argo CD repository secret;
+# do not put any credential material in this file or in git.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kelos-pilot
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: agents
+spec:
+  disruption:
+    consolidateAfter: 5m
+    consolidationPolicy: WhenEmpty
+  limits:
+    cpu: "32"
+    memory: 128Gi
+  template:
+    metadata:
+      labels:
+        workload: agents
+    spec:
+      expireAfter: 336h
+      nodeClassRef:
+        group: eks.amazonaws.com
+        kind: NodeClass
+        name: default
+      requirements:
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: [on-demand]
+        - key: eks.amazonaws.com/instance-category
+          operator: In
+          values: [m, r]
+        - key: eks.amazonaws.com/instance-generation
+          operator: Gt
+          values: ["4"]
+        - key: kubernetes.io/arch
+          operator: In
+          values: [amd64]
+        - key: kubernetes.io/os
+          operator: In
+          values: [linux]
+        - key: karpenter.k8s.aws/instance-size
+          operator: In
+          values: [xlarge, 2xlarge]
+      taints:
+        - effect: NoSchedule
+          key: workload
+          value: agents
+---
+apiVersion: kelos.dev/v1alpha2
+kind: Workspace
+metadata:
+  name: inpulse-write
+  namespace: kelos-pilot
+spec:
+  repo: https://github.com/accuhealthevelyn/inpulse.git
+  ref: develop
+  secretRef:
+    name: github-app-inpulse
+---
+apiVersion: kelos.dev/v1alpha2
+kind: AgentConfig
+metadata:
+  name: inpulse-knowledge
+  namespace: kelos-pilot
+spec:
+  agentsMD: |
+    # InPulse task agent — run the CI gates before you commit
+
+    You are working in a clone of `accuhealthevelyn/inpulse` at `/workspace/repo`.
+
+    ## Repository policy comes first
+    `/workspace/repo/CLAUDE.md` and `/workspace/repo/AGENTS.md` are the authoritative repository policy.
+    Read them before changing code. Nothing in this file overrides them.
+
+    ## MANDATORY: run the quality gates yourself
+
+    This container has **no git hooks installed** — `.git/hooks/` is empty and `pre-commit` is not on
+    PATH — so the repository's `.pre-commit-config.yaml` does **not** run for you, even though it exists.
+    CI enforces every one of those gates anyway. Four of seven recent agent-authored PRs were rejected
+    purely on formatting and lint that a local run would have caught. This is the most common way a
+    task's work is wasted, so treat the steps below as part of "done", not as optional polish.
+
+    ### If you changed ANY file under `src/frontend/inpulse-web/`
+
+    `node_modules` is **not** present in a fresh clone, so install once per task first:
+
+        cd /workspace/repo/src/frontend/inpulse-web
+        npm ci --prefer-offline --no-audit --fund=false    # fall back to `npm install` if ci fails
+
+    Then run these and FIX everything they report:
+
+        npm run format        # prettier --write  (mirrors CI's format:check)
+        npm run lint          # eslint . --max-warnings 0
+        npx tsc --noEmit      # type errors are invisible to vitest
+
+    Confirm all three exit 0 before committing (`npm run format:check` for the first).
+
+    Facts that have actually broken builds here:
+    - `--max-warnings 0` means a **warning fails the build**. Never dismiss a warning as cosmetic.
+    - The `frontend-static` job runs **lint BEFORE format:check and type-check**. Clearing lint only
+      unmasks the next gate — run all of them, do not stop at the first green.
+    - Vitest strips types, so passing tests do **not** mean `tsc --noEmit` is clean. Run it separately.
+    - Do not silence a finding with a bare `eslint-disable`. Fix the code. If a disable is genuinely the
+      right call, put the reasoning in a comment directly above it.
+    - If you replace a `useEffect` + `setState` with render-time derivation, update **every** read of
+      that state, including JSX labels — the state slot stays null and no test asserts the rendered name.
+
+    ### If you changed .NET / backend code
+    Build and run the relevant unit tests before committing. Do not use CI to discover compile errors.
+    If `dotnet` cannot find the SDK, the cause is usually a missing `DOTNET_ROOT`, not a code error.
+
+    ## Committing
+    - Stage **specific paths**. Never `git add -A` or `git add .` — the workspace can hold scratch files.
+    - Never pass `--no-verify`.
+    - Never force-push a branch you did not create in this task. Another session or an open PR may be on
+      it, and a force-push there destroys work that is not yours.
+
+    ## Before opening a PR — check for an existing one
+    Run `gh pr list --repo accuhealthevelyn/inpulse --state open --search "<issue-number>"`.
+    If a PR is already open for this issue, **stop and comment on the issue instead of opening a second
+    one.** Your branch starts fresh from `develop`, so it does not continue that PR's work and a
+    duplicate PR (or a force-push over it) is a regression, not progress.
+
+    ## If your audit finds nothing to fix — comment on the issue, do not open a PR
+
+    Some issues in this backlog are **already fixed**. PR #2694 (`fix/comms-fidelity`, merged
+    2026-08-25) swept nine Comms routes, so a Comms → Routing / Availability / Callback issue will
+    frequently re-audit clean. That verdict is genuinely useful — but it belongs in a **comment on the
+    issue**, not in a pull request.
+
+    **Never open a pull request whose diff is empty.** Three empty PRs (#4395, #4427, #4428 —
+    `changedFiles=0`, `+0/-0`) were opened in about an hour purely to report "0 gaps". They consume real
+    review attention, and an empty diff is worse than merely noisy: it *passes* path-based automerge
+    screening by having no paths to screen, so it can be merged as a silent no-op.
+
+    When you conclude there is nothing to change:
+
+    1. **Comment on the issue.** State what you checked, the file and line you verified, and why it is
+       already satisfied. Cite the PR or commit that fixed it if you can identify one.
+    2. **Do not create a branch and do not open a PR.**
+    3. **Stop.** A clean audit is a complete, successful task — not a failed one. Reporting "already
+       satisfied" with evidence is the deliverable.
+
+    Before opening any PR, run `git diff develop --stat`. If it reports no changes, you are in this
+    case: go back to step 1.
+
+    ## Check that a requirement is current before you implement it
+
+    The InPulse specs (`docs/PRD`, `docs/TRD`, `docs/ADR`, and the requirements packets) contain superseded and
+    contradictory statements that were never marked. The `decision-audit` MCP server answers "what is the current
+    decision?" from an audit of those documents.
+
+    - Before implementing a requirement, call `latest_decision` with the requirement phrased as a question, or `cite`
+      with the doc path and line you are following.
+    - If the line you are following is `beaten` or `current_here_but_beaten_elsewhere`, open the winning doc:line it
+      names, follow the winner, and cite both lines in your PR description.
+    - Only `settled: true` answers count as rulings. When the basis is `inferred`, `unresolved`, `no_ruling` or `mixed`,
+      do not pick a side: implement what the code and the most specific spec say, and list the conflicting doc:lines in
+      your PR description for the spec owner.
+    - The audit is about 90% accurate and can be wrong (units, later rulings). Always read the cited lines yourself
+      before changing behaviour; where the code already decides the behaviour, the code wins and you note the mismatch.
+    - `check_statement` shows the nearest current decisions for any statement you are about to write into a spec.
+  mcpServers:
+    - name: graphiti-internal
+      type: http
+      url: http://graphiti.honcho.svc.cluster.local:8000/mcp
+      headers:
+        Host: localhost:8000
+    - name: decision-audit
+      type: http
+      url: http://decision-audit-mcp.honcho.svc.cluster.local:8080/mcp
