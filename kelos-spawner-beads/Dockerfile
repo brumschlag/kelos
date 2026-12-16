@@ -20,7 +20,7 @@
 # and always installs the latest release, so `install.sh --version X` silently
 # yields whatever is newest. The release asset is fetched directly instead.
 
-ARG BEADS_VERSION=1.1.2
+ARG BEADS_VERSION=1.2.2
 
 FROM debian:stable-slim AS beads
 ARG BEADS_VERSION
