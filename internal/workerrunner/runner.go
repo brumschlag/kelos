@@ -282,6 +282,10 @@ func (r *Runner) runAgent(ctx context.Context, task *kelos.Task) error {
 
 	cmd.Env = taskAgentEnv(os.Environ(), task)
 
+	if err := runPreCommands(ctx, task, cmd.Dir); err != nil {
+		return err
+	}
+
 	err := cmd.Run()
 	if ctx.Err() != nil {
 		// The process group is gone by now, but agent tooling that put itself
@@ -289,7 +293,51 @@ func (r *Runner) runAgent(ctx context.Context, task *kelos.Task) error {
 		// before the runner picks up the next task.
 		killSurvivingTaskProcesses()
 	}
-	return err
+	if err != nil {
+		return err
+	}
+
+	return runPostCommands(ctx, task, cmd.Dir)
+}
+
+// runPreCommands runs the Task's preCommands in the workspace before the agent
+// starts. A failure is returned so the agent never runs: a missing baseline would
+// otherwise yield a result attributed to the wrong Task.
+func runPreCommands(ctx context.Context, task *kelos.Task, workdir string) error {
+	return runHookCommands(ctx, task, workdir, "preCommand", task.Spec.PreCommands)
+}
+
+// has exited, with the same per-Task environment. A failure is returned so the
+// Task fails: a skipped transfer would otherwise be indistinguishable from an
+// agent that produced no changes.
+func runPostCommands(ctx context.Context, task *kelos.Task, workdir string) error {
+	return runHookCommands(ctx, task, workdir, "postCommand", task.Spec.PostCommands)
+}
+
+// runHookCommands runs a Task's hook commands in the workspace with the same
+// per-Task environment the agent receives.
+func runHookCommands(
+	ctx context.Context,
+	task *kelos.Task,
+	workdir string,
+	label string,
+	commands [][]string,
+) error {
+	for i, argv := range commands {
+		if len(argv) == 0 {
+			continue
+		}
+		log.Printf("Running %s %d/%d for task %s", label, i+1, len(commands), task.Name)
+		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+		cmd.Dir = workdir
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		cmd.Env = taskAgentEnv(os.Environ(), task)
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("%s %d (%s): %w", label, i+1, argv[0], err)
+		}
+	}
+	return nil
 }
 
 // configureTaskProcessGroupCancellation prevents a cancelled task from
@@ -459,7 +507,35 @@ func taskAgentEnv(base []string, task *kelos.Task) []string {
 	if task.Spec.UpstreamRepo != "" {
 		env = append(env, "KELOS_UPSTREAM_REPO="+task.Spec.UpstreamRepo)
 	}
+
+	// Per-Task agent environment. Appended last so a Task's value wins over the
+	// pool's pod-level default, letting Tasks on one pool target different
+	// providers. Reserved names are skipped: they are controller-owned, and
+	// letting a Task overwrite its own identity or the refreshed GitHub token
+	// would break task correlation and credential rotation.
+	for _, e := range task.Spec.EnvOverrides {
+		if isReservedEnvName(e.Name) {
+			continue
+		}
+		env = append(env, e.Name+"="+e.Value)
+	}
 	return env
+}
+
+// reservedEnvNames are set by the controller or refreshed by the runner, so a
+// Task must not override them.
+var reservedEnvNames = map[string]struct{}{
+	"GITHUB_TOKEN":        {},
+	"GH_TOKEN":            {},
+	"GH_ENTERPRISE_TOKEN": {},
+}
+
+func isReservedEnvName(name string) bool {
+	if strings.HasPrefix(name, "KELOS_") {
+		return true
+	}
+	_, ok := reservedEnvNames[name]
+	return ok
 }
 
 // currentGitHubToken reads the current GitHub token from the file named by

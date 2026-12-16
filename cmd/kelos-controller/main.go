@@ -86,6 +86,8 @@ func main() {
 	var openCodeImagePullPolicy string
 	var cursorImage string
 	var cursorImagePullPolicy string
+	var grokImage string
+	var grokImagePullPolicy string
 	var spawnerImage string
 	var spawnerBeadsImage string
 	var spawnerImagePullPolicy string
@@ -105,6 +107,7 @@ func main() {
 	var workerRunnerImagePullPolicy string
 	var sessionRuntimeImage string
 	var sessionRuntimeImagePullPolicy string
+	var agentFailFastExitCodes string
 
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
@@ -122,6 +125,8 @@ func main() {
 	flag.StringVar(&openCodeImagePullPolicy, "opencode-image-pull-policy", "", "The image pull policy for OpenCode agent containers (e.g., Always, Never, IfNotPresent).")
 	flag.StringVar(&cursorImage, "cursor-image", controller.CursorImageRepository, "The image repository or tagged image to use for Cursor CLI agent containers.")
 	flag.StringVar(&cursorImagePullPolicy, "cursor-image-pull-policy", "", "The image pull policy for Cursor CLI agent containers (e.g., Always, Never, IfNotPresent).")
+	flag.StringVar(&grokImage, "grok-image", controller.GrokImageRepository, "The image repository or tagged image to use for Grok CLI agent containers.")
+	flag.StringVar(&grokImagePullPolicy, "grok-image-pull-policy", "", "The image pull policy for Grok CLI agent containers (e.g., Always, Never, IfNotPresent).")
 	flag.StringVar(&spawnerImage, "spawner-image", controller.SpawnerImageRepository, "The image repository or tagged image to use for spawner Deployments.")
 	flag.StringVar(&spawnerImagePullPolicy, "spawner-image-pull-policy", "", "The image pull policy for spawner Deployments (e.g., Always, Never, IfNotPresent).")
 	flag.StringVar(&spawnerBeadsImage, "spawner-beads-image", controller.SpawnerBeadsImageRepository, "The image repository or tagged image to use for spawner Deployments with a beads source. This variant carries the beads CLI and git, which the default spawner image does not.")
@@ -141,6 +146,7 @@ func main() {
 	flag.StringVar(&workerRunnerImagePullPolicy, "worker-runner-image-pull-policy", "", "The image pull policy for worker-runner containers (e.g., Always, Never, IfNotPresent).")
 	flag.StringVar(&sessionRuntimeImage, "session-runtime-image", controller.SessionRuntimeImageRepository, "The image repository or tagged image used to inject the runtime into Session Pods.")
 	flag.StringVar(&sessionRuntimeImagePullPolicy, "session-runtime-image-pull-policy", "", "The image pull policy for the Session runtime image (e.g., Always, Never, IfNotPresent).")
+	flag.StringVar(&agentFailFastExitCodes, "agent-fail-fast-exit-codes", controller.FormatExitCodes(controller.DefaultAgentFailFastExitCodes), "Comma-separated agent container exit codes that fail a Task's Job without a retry, for Tasks without their own spec.podFailurePolicy (137: SIGKILL/OOMKilled, 143: SIGTERM/autocompact-thrash stop). Set to an empty value to leave Job.spec.podFailurePolicy unset.")
 
 	opts, applyVerbosity := logging.SetupZapOptions(flag.CommandLine)
 	flag.Parse()
@@ -162,6 +168,7 @@ func main() {
 		{name: "gemini-image", value: &geminiImage},
 		{name: "opencode-image", value: &openCodeImage},
 		{name: "cursor-image", value: &cursorImage},
+		{name: "grok-image", value: &grokImage},
 		{name: "spawner-image", value: &spawnerImage},
 		{name: "spawner-beads-image", value: &spawnerBeadsImage},
 		{name: "ghproxy-image", value: &ghProxyImage},
@@ -189,6 +196,11 @@ func main() {
 	limits, err := controller.ParseResourceList(spawnerResourceLimits)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error parsing --spawner-resource-limits: %v\n", err)
+		os.Exit(1)
+	}
+	failFastExitCodes, err := controller.ParseExitCodes(agentFailFastExitCodes)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error parsing --agent-fail-fast-exit-codes: %v\n", err)
 		os.Exit(1)
 	}
 	if requests != nil || limits != nil {
@@ -277,6 +289,9 @@ func main() {
 	jobBuilder.OpenCodeImagePullPolicy = corev1.PullPolicy(openCodeImagePullPolicy)
 	jobBuilder.CursorImage = cursorImage
 	jobBuilder.CursorImagePullPolicy = corev1.PullPolicy(cursorImagePullPolicy)
+	jobBuilder.GrokImage = grokImage
+	jobBuilder.GrokImagePullPolicy = corev1.PullPolicy(grokImagePullPolicy)
+	jobBuilder.AgentFailFastExitCodes = failFastExitCodes
 	if err = (&controller.TaskReconciler{
 		Client:       mgr.GetClient(),
 		Scheme:       mgr.GetScheme(),
@@ -395,6 +410,8 @@ func main() {
 		OpenCodeImagePullPolicy:     corev1.PullPolicy(openCodeImagePullPolicy),
 		CursorImage:                 cursorImage,
 		CursorImagePullPolicy:       corev1.PullPolicy(cursorImagePullPolicy),
+		GrokImage:                   grokImage,
+		GrokImagePullPolicy:         corev1.PullPolicy(grokImagePullPolicy),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "WorkerPool")
 		os.Exit(1)

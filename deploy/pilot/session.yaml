@@ -1,0 +1,115 @@
+# Interactive Session in the kelos-pilot namespace.
+#
+# Adapted from upstream examples/16-session. Three things differ from upstream,
+# all forced by how this cluster is wired:
+#
+#   1. No ANTHROPIC_API_KEY secret. Agent pods hold no provider credential; they
+#      reach Bedrock through the LiteLLM gateway, so credentials.type is `none`
+#      and the gateway token arrives via podOverrides — the same shape as the
+#      envoverrides-pool WorkerPool in workloads.yaml. Upstream's
+#      credentials-secret.yaml is dropped entirely.
+#   2. `model` is REQUIRED here. The gateway serves its own model names
+#      (claude-haiku, claude-sonnet, claude-opus, minimax) and refuses anything
+#      unmapped rather than substituting. Claude Code's built-in default model id
+#      is NOT one of them, so omitting `model` fails at first turn.
+#   3. storageClassName is pinned. The cluster has no ReadWriteMany class;
+#      auto-ebs-gp3 / ReadWriteOnce is the only option, which is fine because a
+#      Session is a single-replica StatefulSet.
+#
+# Prerequisites:
+#   secret/honcho-gateway-key, key gateway-api-key — the LiteLLM gateway token.
+#   Not created here, since it holds a credential.
+#
+#   The v0.55.0 CRDs. spec.idlePolicy does not exist in v0.49.0, and the API
+#   server rejects it outright rather than pruning it ("unknown field
+#   spec.idlePolicy"), so applying this against the pre-upgrade cluster fails.
+#   Apply it after the controller and CRDs from this branch are rolled out.
+#
+# Apply, then watch it come up:
+#   kubectl apply -f deploy/pilot/session.yaml
+#   kelos get session interactive-review -n kelos-pilot
+#   kelos session connect interactive-review -n kelos-pilot
+apiVersion: kelos.dev/v1alpha2
+kind: Session
+metadata:
+  name: interactive-review
+  namespace: kelos-pilot
+spec:
+  initialBranch: interactive-review
+  initialPrompt: |
+    Inspect this repository and ask what I would like to work on.
+  worker:
+    type: claude-code
+    # The gateway holds the AWS credentials; the pod needs none.
+    credentials:
+      type: none
+    # Use the name the agent understands, not the gateway's own model name.
+    # `claude-sonnet` is what the LiteLLM gateway serves, but Claude Code
+    # validates the name itself and rejects it with
+    # `[claude-code:unrecognized_model]`; it normalizes `claude-sonnet-46` to
+    # claude-sonnet-4-6 and the gateway routes that. This is the value the
+    # inpulse-issues spawner and every Task that has run here use.
+    model: claude-sonnet-46
+    # No worker.image. The controller's --claude-code-image already resolves to
+    # the fork image from values.yaml, so pinning it here duplicates a value that
+    # then has to be bumped in two places -- and did drift: this file kept
+    # v0.49.0-tools through the v0.55.0 retag and the first Session came up on the
+    # old image.
+    #
+    # Sessions do honor worker.image (buildSessionStatefulSet routes a synthetic
+    # Task through the JobBuilder), so set it only to run something other than the
+    # cluster default. Note that setting it also disables Tini, because
+    # isBundledAgentImage matches only the ghcr.io/kelos-dev repositories.
+    #
+    # Smoke-test target: public, read-only Hello-World. To drive real work,
+    # switch to `inpulse-write` (repo accuhealthevelyn/inpulse, ref develop,
+    # secretRef github-token-agent-write) — that token can push the Session
+    # branch and open a PR.
+    workspaceRef:
+      name: envoverrides-scratch
+    # Gives the Session the graphiti-internal MCP server, the same knowledge
+    # graph the inpulse-issues Tasks use. Sessions do get MCP servers despite
+    # replacing /kelos_entrypoint.sh with the session runtime: the runtime
+    # re-runs that entrypoint with KELOS_SESSION_SETUP_ONLY=1, which is what
+    # writes KELOS_MCP_SERVERS into the user-scoped Claude config.
+    agentConfigRefs:
+      - name: inpulse-knowledge
+    podOverrides:
+      # NOTE: deliberately NO activeDeadlineSeconds here. The envoverrides-pool
+      # sets 900s, which is correct for a batch phase but would kill an
+      # interactive Session mid-conversation after 15 minutes. spec.idlePolicy
+      # below is the mechanism that bounds an abandoned Session instead.
+      #
+      # The agent image above is amd64-only and the cluster has 2 arm64 Graviton
+      # nodes, where it would fail with `exec format error`. This also pins the
+      # session-runtime init container, which shares the Pod.
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      env:
+        - name: ANTHROPIC_BASE_URL
+          value: http://bedrock-gateway.honcho.svc.cluster.local
+        - name: ANTHROPIC_AUTH_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: honcho-gateway-key
+              key: gateway-api-key
+        - name: MAX_THINKING_TOKENS
+          value: "0"
+  # An abandoned interactive Session would otherwise hold its Pod indefinitely,
+  # so suspend the runtime after 30 minutes idle. Suspending frees the Pod but
+  # keeps the Session and its PVC, and selecting the Session or connecting a
+  # terminal resumes it, so nothing is lost.
+  #
+  # deleteAfterSeconds is deliberately unset: deletion removes the workspace
+  # storage, discarding any uncommitted changes in the Session branch.
+  idlePolicy:
+    suspendAfterSeconds: 1800
+  # Persistent workspace keeps conversation history across Pod replacement, which
+  # is also what stops initialPrompt being replayed. An emptyDir workspace would
+  # resubmit it after every Pod swap.
+  volumeClaimTemplate:
+    accessModes: [ReadWriteOnce]
+    storageClassName: auto-ebs-gp3
+    resources:
+      requests:
+        storage: 10Gi

@@ -28,6 +28,40 @@ func TestStreamUsage(t *testing.T) {
 			},
 		},
 		{
+			// A scheduler consuming Task results needs turn counts to reason about
+			// phase cost per turn; claude-code reports them on the same result line.
+			name:      "claude-code result includes turns",
+			agentType: "claude-code",
+			content: `{"type":"result","subtype":"success","is_error":false,"num_turns":7,"total_cost_usd":0.02,"usage":{"input_tokens":100,"output_tokens":50}}
+`,
+			want: map[string]string{
+				"cost-usd":      "0.02",
+				"input-tokens":  "100",
+				"output-tokens": "50",
+				"num-turns":     "7",
+			},
+		},
+		{
+			// Tool activity only exists as tool_use blocks in the assistant stream;
+			// the result line carries no counts. A scheduler needs them to reason
+			// about what a phase actually did, so they are accumulated per name.
+			name:      "claude-code counts tool calls by name",
+			agentType: "claude-code",
+			content: `{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Write"}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"thinking"}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"},{"type":"tool_use","name":"Write"}]}}
+{"type":"result","subtype":"success","is_error":false,"num_turns":3,"total_cost_usd":0.02,"usage":{"input_tokens":100,"output_tokens":50}}
+`,
+			want: map[string]string{
+				"cost-usd":       "0.02",
+				"input-tokens":   "100",
+				"output-tokens":  "50",
+				"num-turns":      "3",
+				"tool-calls":     "3",
+				"tool-breakdown": "Bash=1,Write=2",
+			},
+		},
+		{
 			name:      "claude-code uses last result",
 			agentType: "claude-code",
 			content: `{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.01,"usage":{"input_tokens":100,"output_tokens":50}}
@@ -154,6 +188,30 @@ func TestStreamUsage(t *testing.T) {
 			},
 		},
 		{
+			// grok --output-format json emits a single JSON object with a
+			// top-level "usage" map, "text" response, and "total_cost_usd".
+			// Field names verified against bundled grok 1.0.30 docs
+			// (~/.grok/docs/user-guide/14-headless-mode.md).
+			name:      "grok headless json object with usage, text, and cost",
+			agentType: "grok",
+			content: `{"text":"Fixed the bug.","stopReason":"end_turn","sessionId":"abc123","requestId":"xyz789","num_turns":7,"usage":{"input_tokens":7210,"cache_read_input_tokens":41000,"cache_creation_input_tokens":0,"output_tokens":1893,"reasoning_tokens":412,"total_tokens":50103},"total_cost_usd":0.01268905}
+`,
+			want: map[string]string{
+				"cost-usd":      "0.01268905",
+				"input-tokens":  "7210",
+				"output-tokens": "1893",
+				"response":      "Rml4ZWQgdGhlIGJ1Zy4=", // base64("Fixed the bug.")
+			},
+		},
+		{
+			// grok error path: {"type":"error",...} carries no usage, so no
+			// token/cost data is produced (but must not crash).
+			name:      "grok error object returns nil",
+			agentType: "grok",
+			content:   `{"type":"error","message":"Not signed in."}` + "\n",
+			want:      nil,
+		},
+		{
 			name:      "unknown agent type returns nil",
 			agentType: "unknown-agent",
 			content:   `{"type":"result"}` + "\n",
@@ -191,6 +249,7 @@ func TestStreamUsage(t *testing.T) {
 			want: map[string]string{
 				"cost-usd":      "0.01",
 				"input-tokens":  "100",
+				"num-turns":     "2",
 				"output-tokens": "20",
 				"response":      "Rml4ZWQgaW4gdjAuNDcyLg==", // base64("Fixed in v0.472.")
 			},
@@ -203,6 +262,7 @@ func TestStreamUsage(t *testing.T) {
 			want: map[string]string{
 				"cost-usd":      "0.5",
 				"input-tokens":  "100",
+				"num-turns":     "41",
 				"output-tokens": "20",
 				"response":      base64.StdEncoding.EncodeToString([]byte(strings.Repeat("a", 400))),
 			},

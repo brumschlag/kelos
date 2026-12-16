@@ -6,6 +6,19 @@ image:
   tag: "latest"
   pullPolicy: ""
 
+# nodeSelector, tolerations and affinity constrain where the workloads rendered
+# by this chart run: the controller Deployment and the telemetry CronJob, which
+# both run the controller image. Agent pods are not rendered here and are
+# scheduled per-resource through Task.spec.podOverrides and its equivalents on
+# Session and WorkerPool.
+#
+# A mixed-architecture cluster is the common reason to set these: a controller
+# image built for one architecture needs pinning to nodes of that architecture,
+# for example nodeSelector: {kubernetes.io/arch: amd64}.
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
 telemetry:
   enabled: true
 
@@ -44,6 +57,11 @@ codexAuthRefresher:
   schedule: "0 */6 * * *"
 
 controllerImage: ghcr.io/kelos-dev/kelos-controller
+# Overrides the controller image tag only. Without this, image.tag sets both the
+# controller tag and --version, and --version supplies the tag for every other
+# image — so running a patched controller alongside upstream agent images is not
+# otherwise expressible.
+controllerImageTag: ""
 ghproxy:
   image: ghcr.io/kelos-dev/ghproxy
   allowedUpstreams: "https://api.github.com"
@@ -56,6 +74,7 @@ codexImage: ghcr.io/kelos-dev/codex
 geminiImage: ghcr.io/kelos-dev/gemini
 opencodeImage: ghcr.io/kelos-dev/opencode
 cursorImage: ghcr.io/kelos-dev/cursor
+grokImage: ghcr.io/kelos-dev/grok
 spawner:
   image: ghcr.io/kelos-dev/kelos-spawner
   # Used only by TaskSpawners with a beads source. It carries the beads CLI and

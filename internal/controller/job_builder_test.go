@@ -2291,6 +2291,83 @@ func TestBuildCursorJob_DefaultImage(t *testing.T) {
 	}
 }
 
+func TestBuildGrokJob_DefaultImage(t *testing.T) {
+	builder := NewJobBuilder()
+	task := &kelos.Task{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-grok",
+			Namespace: "default",
+		},
+		Spec: kelos.TaskSpec{
+			Type:   AgentTypeGrok,
+			Prompt: "Fix the bug",
+			Credentials: &kelos.Credentials{
+				Type:      kelos.CredentialTypeAPIKey,
+				SecretRef: &kelos.SecretReference{Name: "grok-secret"},
+			},
+			Model: "grok-4.6",
+		},
+	}
+
+	job, err := builder.Build(task, nil, nil, task.Spec.Prompt)
+	if err != nil {
+		t.Fatalf("Build() returned error: %v", err)
+	}
+
+	container := job.Spec.Template.Spec.Containers[0]
+
+	if container.Image != GrokImage {
+		t.Errorf("Expected image %q, got %q", GrokImage, container.Image)
+	}
+
+	if container.Name != kelos.AgentContainerName {
+		t.Errorf("Expected container name %q, got %q", kelos.AgentContainerName, container.Name)
+	}
+
+	if len(container.Command) != 1 || container.Command[0] != "/kelos_entrypoint.sh" {
+		t.Errorf("Expected command [/kelos_entrypoint.sh], got %v", container.Command)
+	}
+
+	foundKelosModel := false
+	foundXAIKey := false
+	for _, env := range container.Env {
+		if env.Name == "KELOS_MODEL" {
+			foundKelosModel = true
+			if env.Value != "grok-4.6" {
+				t.Errorf("KELOS_MODEL value: expected %q, got %q", "grok-4.6", env.Value)
+			}
+		}
+		if env.Name == "XAI_API_KEY" {
+			foundXAIKey = true
+			if env.ValueFrom == nil || env.ValueFrom.SecretKeyRef == nil {
+				t.Error("Expected XAI_API_KEY to reference a secret")
+			} else {
+				if env.ValueFrom.SecretKeyRef.Name != "grok-secret" {
+					t.Errorf("Expected secret name %q, got %q", "grok-secret", env.ValueFrom.SecretKeyRef.Name)
+				}
+				if env.ValueFrom.SecretKeyRef.Key != "XAI_API_KEY" {
+					t.Errorf("Expected secret key %q, got %q", "XAI_API_KEY", env.ValueFrom.SecretKeyRef.Key)
+				}
+			}
+		}
+		if env.Name == "ANTHROPIC_API_KEY" {
+			t.Error("ANTHROPIC_API_KEY should not be set for grok agent type")
+		}
+		if env.Name == "CODEX_API_KEY" {
+			t.Error("CODEX_API_KEY should not be set for grok agent type")
+		}
+		if env.Name == "CURSOR_API_KEY" {
+			t.Error("CURSOR_API_KEY should not be set for grok agent type")
+		}
+	}
+	if !foundKelosModel {
+		t.Error("Expected KELOS_MODEL env var to be set")
+	}
+	if !foundXAIKey {
+		t.Error("Expected XAI_API_KEY env var to be set")
+	}
+}
+
 func TestBuildCursorJob_CustomImage(t *testing.T) {
 	builder := NewJobBuilder()
 	task := &kelos.Task{
@@ -5666,9 +5743,8 @@ func TestBuildJob_NoTaskSpawnerLabelNoEnv(t *testing.T) {
 	}
 }
 
-func TestBuildJob_PodFailurePolicyUnsetByDefault(t *testing.T) {
-	builder := NewJobBuilder()
-	task := &kelos.Task{
+func newPodFailurePolicyTestTask() *kelos.Task {
+	return &kelos.Task{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-pod-failure-policy",
 			Namespace: "default",
@@ -5682,6 +5758,47 @@ func TestBuildJob_PodFailurePolicyUnsetByDefault(t *testing.T) {
 			},
 		},
 	}
+}
+
+// podFailurePolicyAction mirrors the Kubernetes Job controller's evaluation of
+// a podFailurePolicy for a pod whose single named container exited with
+// exitCode and which carries the given pod conditions: rules are evaluated in
+// order and the first match wins. It returns "" when no rule matches, meaning
+// the failure counts against backoffLimit.
+func podFailurePolicyAction(policy *batchv1.PodFailurePolicy, containerName string, exitCode int32, conditions ...corev1.PodConditionType) batchv1.PodFailurePolicyAction {
+	if policy == nil {
+		return ""
+	}
+	for _, rule := range policy.Rules {
+		if req := rule.OnExitCodes; req != nil {
+			if req.ContainerName != nil && *req.ContainerName != containerName {
+				continue
+			}
+			in := false
+			for _, v := range req.Values {
+				if v == exitCode {
+					in = true
+				}
+			}
+			if (req.Operator == batchv1.PodFailurePolicyOnExitCodesOpIn) == in {
+				return rule.Action
+			}
+			continue
+		}
+		for _, pattern := range rule.OnPodConditions {
+			for _, c := range conditions {
+				if pattern.Type == c && pattern.Status == corev1.ConditionTrue {
+					return rule.Action
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func TestBuildJob_DefaultPodFailurePolicyFailsJobOnAgentOOMAndStop(t *testing.T) {
+	builder := NewJobBuilder()
+	task := newPodFailurePolicyTestTask()
 
 	job, err := builder.Build(task, nil, nil, task.Spec.Prompt)
 	if err != nil {
@@ -5691,9 +5808,178 @@ func TestBuildJob_PodFailurePolicyUnsetByDefault(t *testing.T) {
 	if *job.Spec.BackoffLimit != 1 {
 		t.Errorf("Expected BackoffLimit 1, got %d", *job.Spec.BackoffLimit)
 	}
+	// podFailurePolicy is only valid with restartPolicy Never.
+	if got := job.Spec.Template.Spec.RestartPolicy; got != corev1.RestartPolicyNever {
+		t.Fatalf("Expected pod RestartPolicy Never, got %q", got)
+	}
+	if job.Spec.Template.Spec.Containers[0].Name != kelos.AgentContainerName {
+		t.Fatalf("Expected first container %q, got %q", kelos.AgentContainerName, job.Spec.Template.Spec.Containers[0].Name)
+	}
 
+	want := &batchv1.PodFailurePolicy{
+		Rules: []batchv1.PodFailurePolicyRule{
+			{
+				Action: batchv1.PodFailurePolicyActionIgnore,
+				OnPodConditions: []batchv1.PodFailurePolicyOnPodConditionsPattern{
+					{Type: corev1.DisruptionTarget, Status: corev1.ConditionTrue},
+				},
+			},
+			{
+				Action: batchv1.PodFailurePolicyActionFailJob,
+				OnExitCodes: &batchv1.PodFailurePolicyOnExitCodesRequirement{
+					ContainerName: ptr.To(kelos.AgentContainerName),
+					Operator:      batchv1.PodFailurePolicyOnExitCodesOpIn,
+					Values:        []int32{137, 143},
+				},
+			},
+		},
+	}
+	gotJSON, _ := json.Marshal(job.Spec.PodFailurePolicy)
+	wantJSON, _ := json.Marshal(want)
+	if string(gotJSON) != string(wantJSON) {
+		t.Fatalf("PodFailurePolicy =\n  %s\nwant\n  %s", gotJSON, wantJSON)
+	}
+}
+
+func TestBuildJob_DefaultPodFailurePolicyPreservesOtherRetries(t *testing.T) {
+	builder := NewJobBuilder()
+	task := newPodFailurePolicyTestTask()
+
+	job, err := builder.Build(task, nil, nil, task.Spec.Prompt)
+	if err != nil {
+		t.Fatalf("Build() returned error: %v", err)
+	}
+	policy := job.Spec.PodFailurePolicy
+
+	tests := []struct {
+		name       string
+		container  string
+		exitCode   int32
+		conditions []corev1.PodConditionType
+		want       batchv1.PodFailurePolicyAction
+	}{
+		{name: "agent OOMKilled", container: kelos.AgentContainerName, exitCode: 137, want: batchv1.PodFailurePolicyActionFailJob},
+		{name: "agent stopped for thrash", container: kelos.AgentContainerName, exitCode: 143, want: batchv1.PodFailurePolicyActionFailJob},
+		{name: "ordinary agent failure follows backoffLimit", container: kelos.AgentContainerName, exitCode: 1, want: ""},
+		{name: "other agent exit code follows backoffLimit", container: kelos.AgentContainerName, exitCode: 2, want: ""},
+		{name: "init container killed follows backoffLimit", container: "git-clone", exitCode: 137, want: ""},
+		{name: "sidecar terminated follows backoffLimit", container: "sidecar", exitCode: 143, want: ""},
+		{name: "preempted agent is ignored", container: kelos.AgentContainerName, exitCode: 143, conditions: []corev1.PodConditionType{corev1.DisruptionTarget}, want: batchv1.PodFailurePolicyActionIgnore},
+		{name: "evicted agent is ignored", container: kelos.AgentContainerName, exitCode: 137, conditions: []corev1.PodConditionType{corev1.DisruptionTarget}, want: batchv1.PodFailurePolicyActionIgnore},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := podFailurePolicyAction(policy, tt.container, tt.exitCode, tt.conditions...); got != tt.want {
+				t.Fatalf("Action for %s exit %d = %q, want %q", tt.container, tt.exitCode, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBuildJob_AgentFailFastExitCodesOverride(t *testing.T) {
+	builder := NewJobBuilder()
+	builder.AgentFailFastExitCodes = []int32{137}
+	task := newPodFailurePolicyTestTask()
+
+	job, err := builder.Build(task, nil, nil, task.Spec.Prompt)
+	if err != nil {
+		t.Fatalf("Build() returned error: %v", err)
+	}
+	if job.Spec.PodFailurePolicy == nil || len(job.Spec.PodFailurePolicy.Rules) != 2 {
+		t.Fatalf("Expected 2 PodFailurePolicy rules, got %#v", job.Spec.PodFailurePolicy)
+	}
+	onExitCodes := job.Spec.PodFailurePolicy.Rules[1].OnExitCodes
+	if onExitCodes == nil || len(onExitCodes.Values) != 1 || onExitCodes.Values[0] != 137 {
+		t.Fatalf("Expected FailJob exit codes [137], got %#v", onExitCodes)
+	}
+	if got := podFailurePolicyAction(job.Spec.PodFailurePolicy, kelos.AgentContainerName, 143); got != "" {
+		t.Fatalf("Expected exit 143 to follow backoffLimit with override [137], got %q", got)
+	}
+}
+
+func TestBuildJob_AgentFailFastExitCodesDisabled(t *testing.T) {
+	builder := NewJobBuilder()
+	builder.AgentFailFastExitCodes = nil
+	task := newPodFailurePolicyTestTask()
+
+	job, err := builder.Build(task, nil, nil, task.Spec.Prompt)
+	if err != nil {
+		t.Fatalf("Build() returned error: %v", err)
+	}
 	if job.Spec.PodFailurePolicy != nil {
-		t.Fatalf("Expected PodFailurePolicy to be unset, got %#v", job.Spec.PodFailurePolicy)
+		t.Fatalf("Expected PodFailurePolicy to be unset when fail-fast exit codes are disabled, got %#v", job.Spec.PodFailurePolicy)
+	}
+	if *job.Spec.BackoffLimit != 1 {
+		t.Errorf("Expected BackoffLimit 1, got %d", *job.Spec.BackoffLimit)
+	}
+}
+
+func TestBuildJob_DefaultPodFailurePolicyNotSharedBetweenJobs(t *testing.T) {
+	builder := NewJobBuilder()
+	first, err := builder.Build(newPodFailurePolicyTestTask(), nil, nil, "Hello")
+	if err != nil {
+		t.Fatalf("Build() returned error: %v", err)
+	}
+	first.Spec.PodFailurePolicy.Rules[1].OnExitCodes.Values[0] = 1
+
+	second, err := builder.Build(newPodFailurePolicyTestTask(), nil, nil, "Hello")
+	if err != nil {
+		t.Fatalf("Build() returned error: %v", err)
+	}
+	if got := second.Spec.PodFailurePolicy.Rules[1].OnExitCodes.Values; got[0] != 137 {
+		t.Fatalf("Expected a fresh policy per Job, got exit codes %v", got)
+	}
+	if builder.AgentFailFastExitCodes[0] != 137 {
+		t.Fatalf("Expected builder exit codes to be unchanged, got %v", builder.AgentFailFastExitCodes)
+	}
+}
+
+func TestFormatExitCodesRoundTripsDefault(t *testing.T) {
+	formatted := FormatExitCodes(DefaultAgentFailFastExitCodes)
+	if formatted != "137,143" {
+		t.Fatalf("FormatExitCodes(default) = %q, want %q", formatted, "137,143")
+	}
+	parsed, err := ParseExitCodes(formatted)
+	if err != nil {
+		t.Fatalf("ParseExitCodes(%q) returned error: %v", formatted, err)
+	}
+	if fmt.Sprint(parsed) != fmt.Sprint(DefaultAgentFailFastExitCodes) {
+		t.Fatalf("Round trip = %v, want %v", parsed, DefaultAgentFailFastExitCodes)
+	}
+}
+
+func TestParseExitCodes(t *testing.T) {
+	tests := []struct {
+		name    string
+		in      string
+		want    []int32
+		wantErr bool
+	}{
+		{name: "default", in: "137,143", want: []int32{137, 143}},
+		{name: "spaces unsorted duplicates", in: " 143, 137 ,143", want: []int32{137, 143}},
+		{name: "empty disables", in: "", want: nil},
+		{name: "blank disables", in: "  ", want: nil},
+		{name: "zero rejected", in: "0,137", wantErr: true},
+		{name: "negative rejected", in: "-1", wantErr: true},
+		{name: "non-numeric rejected", in: "oom", wantErr: true},
+		{name: "empty element rejected", in: "137,,143", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ParseExitCodes(tt.in)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("ParseExitCodes(%q) = %v, want error", tt.in, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseExitCodes(%q) returned error: %v", tt.in, err)
+			}
+			if fmt.Sprint(got) != fmt.Sprint(tt.want) || (got == nil) != (tt.want == nil) {
+				t.Fatalf("ParseExitCodes(%q) = %v, want %v", tt.in, got, tt.want)
+			}
+		})
 	}
 }
 
@@ -5775,6 +6061,10 @@ func TestBuildJob_PodFailurePolicyOverride(t *testing.T) {
 	}
 	if len(rules[1].OnExitCodes.Values) != 1 || rules[1].OnExitCodes.Values[0] != 0 {
 		t.Errorf("Expected exit codes values [0], got %v", rules[1].OnExitCodes.Values)
+	}
+	// A Task-level policy replaces the controller default; it is not merged.
+	if rules[1].OnExitCodes.ContainerName != nil {
+		t.Errorf("Expected the Task policy verbatim, got containerName %q", *rules[1].OnExitCodes.ContainerName)
 	}
 }
 
@@ -7513,5 +7803,114 @@ func TestBranchSetupFetchesBlobsWithoutSavedCredentials(t *testing.T) {
 	cfg.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
 	if out, err := cfg.Output(); err == nil && strings.TrimSpace(string(out)) != "" {
 		t.Errorf("Expected no credential.helper in .git/config, got %q", out)
+	}
+}
+
+// The helper being correct is not enough — the Job must actually use it. Reverting
+// the call site to agentProcessCommand left every other test passing, so this
+// asserts the wiring itself.
+func TestBuildAgentJob_RunsTaskHookCommands(t *testing.T) {
+	builder := NewJobBuilder()
+	task := &kelos.Task{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-hooks", Namespace: "default"},
+		Spec: kelos.TaskSpec{
+			Type:   AgentTypeClaudeCode,
+			Prompt: "Hello",
+			Credentials: &kelos.Credentials{
+				Type:      kelos.CredentialTypeAPIKey,
+				SecretRef: &kelos.SecretReference{Name: "my-secret"},
+			},
+			PreCommands:  [][]string{{"sh", "-c", "echo kelos-pre-marker"}},
+			PostCommands: [][]string{{"sh", "-c", "echo kelos-post-marker"}},
+		},
+	}
+
+	job, err := builder.Build(task, nil, nil, task.Spec.Prompt)
+	if err != nil {
+		t.Fatalf("Build() returned error: %v", err)
+	}
+
+	command := strings.Join(job.Spec.Template.Spec.Containers[0].Command, " ")
+	if !strings.Contains(command, "kelos-pre-marker") {
+		t.Errorf("preCommands not present in container command: %q", command)
+	}
+	if !strings.Contains(command, "kelos-post-marker") {
+		t.Errorf("postCommands not present in container command: %q", command)
+	}
+	// The prompt is passed via Args, so it must survive as "$@".
+	if !strings.Contains(command, `"$@"`) {
+		t.Errorf("expected the prompt to be forwarded as \"$@\": %q", command)
+	}
+}
+
+// A Task without hooks must keep the plain entrypoint, so the common path gains
+// no shell dependency (which would break shell-less custom images).
+func TestBuildAgentJob_WithoutHooksUsesPlainEntrypoint(t *testing.T) {
+	builder := NewJobBuilder()
+	task := &kelos.Task{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-nohooks", Namespace: "default"},
+		Spec: kelos.TaskSpec{
+			Type:   AgentTypeClaudeCode,
+			Prompt: "Hello",
+			Credentials: &kelos.Credentials{
+				Type:      kelos.CredentialTypeAPIKey,
+				SecretRef: &kelos.SecretReference{Name: "my-secret"},
+			},
+		},
+	}
+
+	job, err := builder.Build(task, nil, nil, task.Spec.Prompt)
+	if err != nil {
+		t.Fatalf("Build() returned error: %v", err)
+	}
+
+	command := job.Spec.Template.Spec.Containers[0].Command
+	last := command[len(command)-1]
+	if last != "/kelos_entrypoint.sh" {
+		t.Errorf("expected the entrypoint to be invoked directly, got %v", command)
+	}
+}
+
+// envOverrides had the same defect as pre/postCommands: only the pooled
+// worker-runner applied them, so on a non-pooled Job the six variables Foreman
+// sets (server URL, token, correlation ids) never reached the container and its
+// PreToolUse hook denied every tool call for want of configuration.
+func TestBuildAgentJob_AppliesTaskEnvOverrides(t *testing.T) {
+	builder := NewJobBuilder()
+	task := &kelos.Task{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-envoverrides", Namespace: "default"},
+		Spec: kelos.TaskSpec{
+			Type:   AgentTypeClaudeCode,
+			Prompt: "Hello",
+			Credentials: &kelos.Credentials{
+				Type:      kelos.CredentialTypeAPIKey,
+				SecretRef: &kelos.SecretReference{Name: "my-secret"},
+			},
+			EnvOverrides: []corev1.EnvVar{
+				{Name: "FOREMAN_SERVER_URL", Value: "http://foreman-server:4766"},
+				{Name: "FOREMAN_RUN_ID", Value: "run-1"},
+				// Controller-owned: a Task must not be able to forge these.
+				{Name: "KELOS_SETUP_COMMAND", Value: "touch /pwned"},
+			},
+		},
+	}
+
+	job, err := builder.Build(task, nil, nil, task.Spec.Prompt)
+	if err != nil {
+		t.Fatalf("Build() returned error: %v", err)
+	}
+
+	got := map[string]string{}
+	for _, e := range job.Spec.Template.Spec.Containers[0].Env {
+		got[e.Name] = e.Value
+	}
+	if got["FOREMAN_SERVER_URL"] != "http://foreman-server:4766" {
+		t.Errorf("FOREMAN_SERVER_URL not applied: %v", got["FOREMAN_SERVER_URL"])
+	}
+	if got["FOREMAN_RUN_ID"] != "run-1" {
+		t.Errorf("FOREMAN_RUN_ID not applied: %v", got["FOREMAN_RUN_ID"])
+	}
+	if v, ok := got["KELOS_SETUP_COMMAND"]; ok && v == "touch /pwned" {
+		t.Errorf("a Task forged a reserved controller-owned env var")
 	}
 }

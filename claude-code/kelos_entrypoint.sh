@@ -90,10 +90,32 @@ if [ -n "${KELOS_PLUGIN_DIR:-}" ] && [ -d "${KELOS_PLUGIN_DIR}" ]; then
   done
 fi
 
-claude "${ARGS[@]}" | /kelos/kelos-capture
+# Record Claude Code's PID so kelos-capture can stop it early when it detects
+# autocompact thrash. The group records its own PID and then execs claude, so
+# the recorded PID is the claude process itself.
+KELOS_AGENT_PID_FILE="$(mktemp 2>/dev/null || true)"
+export KELOS_AGENT_PID_FILE
+
+{
+  if [ -n "$KELOS_AGENT_PID_FILE" ]; then
+    printf '%s\n' "$BASHPID" >"$KELOS_AGENT_PID_FILE"
+  fi
+  exec claude "${ARGS[@]}"
+} | /kelos/kelos-capture
 PIPE_EXIT_CODES=("${PIPESTATUS[@]}")
+if [ -n "$KELOS_AGENT_PID_FILE" ]; then
+  rm -f "$KELOS_AGENT_PID_FILE"
+fi
 AGENT_EXIT_CODE=${PIPE_EXIT_CODES[0]}
 CAPTURE_EXIT_CODE=${PIPE_EXIT_CODES[1]}
+
+# 143 from kelos-capture means it stopped the agent for autocompact thrash
+# (capture.ExitThrashStopped). Surface it whatever the agent exited with: an
+# agent that handles SIGTERM may exit 0 or 1, and only 143 matches the
+# controller's podFailurePolicy FailJob rule that stops a pointless retry.
+if [ "$CAPTURE_EXIT_CODE" -eq 143 ]; then
+  exit 143
+fi
 
 if [ "$AGENT_EXIT_CODE" -ne 0 ]; then
   exit "$AGENT_EXIT_CODE"

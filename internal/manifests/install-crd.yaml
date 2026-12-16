@@ -7878,6 +7878,7 @@ spec:
                     - gemini
                     - opencode
                     - cursor
+                    - grok
                     - ""
                     type: string
                   workspaceRef:
@@ -15406,6 +15407,7 @@ spec:
                         - gemini
                         - opencode
                         - cursor
+                        - grok
                         - ""
                         type: string
                       workspaceRef:
@@ -23217,6 +23219,185 @@ spec:
 
                   Deprecated: use spec.worker.effort instead.
                 type: string
+              envOverrides:
+                description: |-
+                  EnvOverrides sets additional environment variables for this Task's agent
+                  process only.
+
+                  This is the per-Task environment channel for pooled Tasks. A worker pod is
+                  long-lived and serves many Tasks, so pod-level env cannot hold a per-Task
+                  value, and podOverrides is unavailable alongside workerPoolRef because it
+                  mutates the pool's shared pod template. These values are applied by the
+                  worker-runner as it assembles the environment for a single agent
+                  invocation, so they take effect without restarting the worker.
+
+                  Values are literals only; referencing a Secret or ConfigMap key is
+                  rejected, because the worker resolves this environment itself and a
+                  reference would otherwise be silently dropped. Names reserved by Kelos (the
+                  KELOS_ prefix and the GitHub token variables) are ignored, so a Task cannot
+                  spoof its own identity or the refreshed credentials.
+                items:
+                  description: EnvVar represents an environment variable present in
+                    a Container.
+                  properties:
+                    name:
+                      description: |-
+                        Name of the environment variable.
+                        May consist of any printable ASCII characters except '='.
+                      type: string
+                    value:
+                      description: |-
+                        Variable references $(VAR_NAME) are expanded
+                        using the previously defined environment variables in the container and
+                        any service environment variables. If a variable cannot be resolved,
+                        the reference in the input string will be unchanged. Double $$ are reduced
+                        to a single $, which allows for escaping the $(VAR_NAME) syntax: i.e.
+                        "$$(VAR_NAME)" will produce the string literal "$(VAR_NAME)".
+                        Escaped references will never be expanded, regardless of whether the variable
+                        exists or not.
+                        Defaults to "".
+                      type: string
+                    valueFrom:
+                      description: Source for the environment variable's value. Cannot
+                        be used if value is not empty.
+                      properties:
+                        configMapKeyRef:
+                          description: Selects a key of a ConfigMap.
+                          properties:
+                            key:
+                              description: The key to select.
+                              type: string
+                            name:
+                              default: ""
+                              description: |-
+                                Name of the referent.
+                                This field is effectively required, but due to backwards compatibility is
+                                allowed to be empty. Instances of this type with an empty value here are
+                                almost certainly wrong.
+                                More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                              type: string
+                            optional:
+                              description: Specify whether the ConfigMap or its key
+                                must be defined
+                              type: boolean
+                          required:
+                          - key
+                          type: object
+                          x-kubernetes-map-type: atomic
+                        fieldRef:
+                          description: |-
+                            Selects a field of the pod: supports metadata.name, metadata.namespace, `metadata.labels['<KEY>']`, `metadata.annotations['<KEY>']`,
+                            spec.nodeName, spec.serviceAccountName, status.hostIP, status.podIP, status.podIPs.
+                          properties:
+                            apiVersion:
+                              description: Version of the schema the FieldPath is
+                                written in terms of, defaults to "v1".
+                              type: string
+                            fieldPath:
+                              description: Path of the field to select in the specified
+                                API version.
+                              type: string
+                          required:
+                          - fieldPath
+                          type: object
+                          x-kubernetes-map-type: atomic
+                        fileKeyRef:
+                          description: |-
+                            FileKeyRef selects a key of the env file.
+                            Requires the EnvFiles feature gate to be enabled.
+                          properties:
+                            key:
+                              description: |-
+                                The key within the env file. An invalid key will prevent the pod from starting.
+                                The keys defined within a source may consist of any printable ASCII characters except '='.
+                                During Alpha stage of the EnvFiles feature gate, the key size is limited to 128 characters.
+                              type: string
+                            optional:
+                              default: false
+                              description: |-
+                                Specify whether the file or its key must be defined. If the file or key
+                                does not exist, then the env var is not published.
+                                If optional is set to true and the specified key does not exist,
+                                the environment variable will not be set in the Pod's containers.
+
+                                If optional is set to false and the specified key does not exist,
+                                an error will be returned during Pod creation.
+                              type: boolean
+                            path:
+                              description: |-
+                                The path within the volume from which to select the file.
+                                Must be relative and may not contain the '..' path or start with '..'.
+                              type: string
+                            volumeName:
+                              description: The name of the volume mount containing
+                                the env file.
+                              type: string
+                          required:
+                          - key
+                          - path
+                          - volumeName
+                          type: object
+                          x-kubernetes-map-type: atomic
+                        resourceFieldRef:
+                          description: |-
+                            Selects a resource of the container: only resources limits and requests
+                            (limits.cpu, limits.memory, limits.ephemeral-storage, requests.cpu, requests.memory and requests.ephemeral-storage) are currently supported.
+                          properties:
+                            containerName:
+                              description: 'Container name: required for volumes,
+                                optional for env vars'
+                              type: string
+                            divisor:
+                              anyOf:
+                              - type: integer
+                              - type: string
+                              description: Specifies the output format of the exposed
+                                resources, defaults to "1"
+                              pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                              x-kubernetes-int-or-string: true
+                            resource:
+                              description: 'Required: resource to select'
+                              type: string
+                          required:
+                          - resource
+                          type: object
+                          x-kubernetes-map-type: atomic
+                        secretKeyRef:
+                          description: Selects a key of a secret in the pod's namespace
+                          properties:
+                            key:
+                              description: The key of the secret to select from.  Must
+                                be a valid secret key.
+                              type: string
+                            name:
+                              default: ""
+                              description: |-
+                                Name of the referent.
+                                This field is effectively required, but due to backwards compatibility is
+                                allowed to be empty. Instances of this type with an empty value here are
+                                almost certainly wrong.
+                                More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                              type: string
+                            optional:
+                              description: Specify whether the Secret or its key must
+                                be defined
+                              type: boolean
+                          required:
+                          - key
+                          type: object
+                          x-kubernetes-map-type: atomic
+                      type: object
+                  required:
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+                x-kubernetes-validations:
+                - message: envOverrides values must be literals; valueFrom is not
+                    supported because the worker resolves this environment itself
+                  rule: self.all(e, !has(e.valueFrom))
               image:
                 description: |-
                   Image optionally overrides the default agent container image.
@@ -23234,8 +23415,12 @@ spec:
               podFailurePolicy:
                 description: |-
                   PodFailurePolicy specifies how failed pods affect the backing Job's
-                  retry accounting. If unset, Kelos leaves Job.spec.podFailurePolicy unset
-                  and Kubernetes default Job handling applies.
+                  retry accounting. When set, it replaces the controller default. If
+                  unset, Kelos applies the controller default: disruptions are ignored and
+                  the Job fails without a retry when the agent container exits with one
+                  of the controller's --agent-fail-fast-exit-codes (default 137,143). If
+                  that flag is empty, Job.spec.podFailurePolicy is left unset and
+                  Kubernetes default Job handling applies.
                 properties:
                   rules:
                     description: |-
@@ -30130,6 +30315,40 @@ spec:
                       type: object
                     type: array
                 type: object
+              postCommands:
+                description: |-
+                  PostCommands are exec-form commands run by the worker-runner after the
+                  agent exits, in the workspace directory, with the same per-Task
+                  environment as the agent.
+
+                  An external scheduler consuming a Task's output needs the result off the
+                  pod before it is reclaimed, and asking the agent to run the transfer as its
+                  last act is unreliable: it depends on the model following an exact
+                  instruction and costs a turn. This runs in the runtime instead.
+
+                  A non-zero exit fails the Task, because a silently skipped transfer is
+                  indistinguishable from an agent that changed nothing.
+                items:
+                  items:
+                    type: string
+                  type: array
+                type: array
+              preCommands:
+                description: |-
+                  PreCommands are exec-form commands run by the worker-runner before the
+                  agent starts, in the workspace directory, with the same per-Task
+                  environment as the agent.
+
+                  A pooled worker's workspace persists across every Task it serves, so a
+                  scheduler that needs to attribute changes to one Task must record a marker
+                  before the agent runs. A non-zero exit fails the Task without starting the
+                  agent, because proceeding would produce a result attributed to the wrong
+                  Task.
+                items:
+                  items:
+                    type: string
+                  type: array
+                type: array
               prompt:
                 description: Prompt is the task prompt to send to the agent.
                 type: string
@@ -30156,6 +30375,7 @@ spec:
                 - gemini
                 - opencode
                 - cursor
+                - grok
                 - ""
                 type: string
               upstreamRepo:
@@ -37040,6 +37260,7 @@ spec:
                     - gemini
                     - opencode
                     - cursor
+                    - grok
                     - ""
                     type: string
                   workspaceRef:
@@ -44693,6 +44914,7 @@ spec:
                               - gemini
                               - opencode
                               - cursor
+                              - grok
                               - ""
                               type: string
                             workspaceRef:
@@ -44996,6 +45218,7 @@ spec:
                 - gemini
                 - opencode
                 - cursor
+                - grok
                 type: string
               usage:
                 description: Usage contains structured token and cost usage reported
@@ -52382,6 +52605,47 @@ spec:
                         items:
                           type: string
                         type: array
+                      onFailure:
+                        description: |-
+                          OnFailure bounds how many times a failing issue is retried. See the
+                          v1alpha2 type for the full rationale.
+                        properties:
+                          attemptLabelPrefix:
+                            description: |-
+                              AttemptLabelPrefix is the prefix for the per-failure attempt label.
+                              Defaults to "kelos-attempt-".
+                            type: string
+                          blockedLabel:
+                            description: |-
+                              BlockedLabel is applied when MaxAttempts is exhausted. Defaults to
+                              "kelos-blocked".
+                            type: string
+                          maxAttempts:
+                            description: |-
+                              MaxAttempts is how many failures are retried before the issue is marked
+                              blocked. Defaults to 3. Set to 0 to disable the ceiling.
+                            format: int32
+                            minimum: 0
+                            type: integer
+                          removeLabels:
+                            description: RemoveLabels are removed from the issue when
+                              MaxAttempts is exhausted.
+                            items:
+                              type: string
+                            type: array
+                        type: object
+                      onSuccess:
+                        description: |-
+                          OnSuccess configures what happens to the originating issue when a Task
+                          created from it succeeds. See the v1alpha2 type for the full rationale.
+                        properties:
+                          removeLabels:
+                            description: RemoveLabels are removed from the issue when
+                              its Task succeeds.
+                            items:
+                              type: string
+                            type: array
+                        type: object
                       pollInterval:
                         description: |-
                           PollInterval overrides spec.pollInterval for this source (e.g., "30s", "5m").
@@ -53664,8 +53928,8 @@ spec:
                   podFailurePolicy:
                     description: |-
                       PodFailurePolicy specifies how failed pods affect spawned Tasks' backing
-                      Job retry accounting. If unset, spawned Tasks leave
-                      Job.spec.podFailurePolicy unset and Kubernetes default Job handling applies.
+                      Job retry accounting. If unset, spawned Tasks get the controller default
+                      described on Task.spec.podFailurePolicy.
                     properties:
                       rules:
                         description: |-
@@ -60622,6 +60886,7 @@ spec:
                     - gemini
                     - opencode
                     - cursor
+                    - grok
                     - ""
                     type: string
                   upstreamRepo:
@@ -67555,6 +67820,7 @@ spec:
                         - gemini
                         - opencode
                         - cursor
+                        - grok
                         - ""
                         type: string
                       workspaceRef:
@@ -67850,6 +68116,65 @@ spec:
                         items:
                           type: string
                         type: array
+                      onFailure:
+                        description: |-
+                          OnFailure bounds how many times a failing issue is retried. Requires
+                          reporting to be enabled.
+                        properties:
+                          attemptLabelPrefix:
+                            description: |-
+                              AttemptLabelPrefix is the prefix for the per-failure attempt label; the
+                              attempt number is appended. Defaults to "kelos-attempt-".
+                            type: string
+                          blockedLabel:
+                            description: |-
+                              BlockedLabel is applied when MaxAttempts is exhausted. Defaults to
+                              "kelos-blocked".
+
+                              NOTE: applying this label does NOT by itself stop discovery. Add it to
+                              excludeLabels as well if you want a second, independent control —
+                              RemoveLabels below is the one that actually breaks the loop.
+                            type: string
+                          maxAttempts:
+                            description: |-
+                              MaxAttempts is how many failures are retried before the issue is marked
+                              blocked. Defaults to 3. Set to 0 to disable the ceiling, which restores
+                              the unbounded-retry behaviour.
+                            format: int32
+                            minimum: 0
+                            type: integer
+                          removeLabels:
+                            description: |-
+                              RemoveLabels are removed from the issue when MaxAttempts is exhausted.
+                              Set this to the trigger label: removing it is what stops the issue being
+                              rediscovered, independently of excludeLabels.
+                            items:
+                              type: string
+                            type: array
+                        type: object
+                      onSuccess:
+                        description: |-
+                          OnSuccess configures what happens to the originating issue when a Task
+                          created from it succeeds. Requires reporting to be enabled, which is what
+                          supplies the authenticated GitHub writer.
+                        properties:
+                          removeLabels:
+                            description: |-
+                              RemoveLabels are removed from the issue when its Task succeeds.
+
+                              Set this to the trigger label to make an opt-in trigger one-shot. Without
+                              it the label persists for ever, and the ONLY thing preventing the same
+                              issue from being spawned again is the existence of the Task object — which
+                              taskTemplate.ttlSecondsAfterFinished deletes. That inversion (a permanent
+                              trigger guarded by an expiring memory) makes every completed issue re-run
+                              on the TTL period, indefinitely.
+
+                              Removal is best-effort: a failure is logged and counted, and never fails
+                              the Task. Removing an absent label is not an error.
+                            items:
+                              type: string
+                            type: array
+                        type: object
                       pollInterval:
                         description: |-
                           PollInterval is how often this source is polled (e.g., "30s", "5m").
@@ -76453,6 +76778,7 @@ spec:
                     - gemini
                     - opencode
                     - cursor
+                    - grok
                     - ""
                     type: string
                   workspaceRef:

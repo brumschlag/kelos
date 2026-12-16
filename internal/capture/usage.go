@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/kelos-dev/kelos/internal/claudecode"
@@ -26,7 +28,7 @@ type usageAccumulator interface {
 func newUsageAccumulator(agentType string) usageAccumulator {
 	switch agentType {
 	case "claude-code":
-		return &lastResultAccumulator{extract: extractClaudeCode}
+		return &lastResultAccumulator{extract: extractClaudeCode, countTools: true}
 	case "codex":
 		return &sumAccumulator{event: "turn.completed", extract: extractCodexUsage, extractResponse: extractCodexResponse}
 	case "gemini":
@@ -35,6 +37,8 @@ func newUsageAccumulator(agentType string) usageAccumulator {
 		return &sumAccumulator{event: "step_finish", extract: extractOpencodeUsage, extractResponse: extractOpencodeResponse}
 	case "cursor":
 		return &lastResultAccumulator{extract: extractCursor}
+	case "grok":
+		return &grokAccumulator{}
 	default:
 		return nil
 	}
@@ -53,6 +57,13 @@ func newUsageAccumulator(agentType string) usageAccumulator {
 // forwarded faithfully (memory cost is bounded by the longest line, which
 // the agent producer is already holding).
 func StreamUsage(agentType string, r io.Reader, w io.Writer) (usage map[string]string, err error) {
+	return streamUsage(agentType, r, w, nil)
+}
+
+// streamUsage is StreamUsage with an optional per-line hook. The hook sees
+// each line (without its newline) after it has been forwarded to w; when it
+// returns false, reading stops early and the usage parsed so far is returned.
+func streamUsage(agentType string, r io.Reader, w io.Writer, hook func(line []byte) bool) (usage map[string]string, err error) {
 	acc := newUsageAccumulator(agentType)
 	bw := bufio.NewWriter(w)
 	defer func() {
@@ -76,14 +87,15 @@ func StreamUsage(agentType string, r io.Reader, w io.Writer) (usage map[string]s
 					return nil, werr
 				}
 			}
-			if acc != nil {
-				body := line
-				if body[len(body)-1] == '\n' {
-					body = body[:len(body)-1]
-				}
-				if len(body) > 0 {
-					acc.addLine(body)
-				}
+			body := line
+			if body[len(body)-1] == '\n' {
+				body = body[:len(body)-1]
+			}
+			if acc != nil && len(body) > 0 {
+				acc.addLine(body)
+			}
+			if hook != nil && len(body) > 0 && !hook(body) {
+				break
 			}
 		}
 		if readErr != nil {
@@ -131,12 +143,19 @@ type lastResultAccumulator struct {
 	extract         func(map[string]any) map[string]string
 	extractResponse func(map[string]any) string
 	response        string
+	// countTools accumulates tool_use blocks by name. Tool activity appears only
+	// in the assistant stream; the result line reports no counts.
+	countTools bool
+	toolCounts map[string]int
 }
 
 func (a *lastResultAccumulator) addLine(line []byte) {
 	m := parseLine(line)
 	if m == nil {
 		return
+	}
+	if a.countTools {
+		a.addToolUses(m)
 	}
 	if m["type"] == "result" {
 		a.last = m
@@ -164,7 +183,60 @@ func (a *lastResultAccumulator) result() map[string]string {
 			r["response"] = base64.StdEncoding.EncodeToString([]byte(a.response))
 		}
 	}
+	if total, breakdown := a.toolSummary(); total > 0 {
+		if r == nil {
+			r = make(map[string]string)
+		}
+		r["tool-calls"] = strconv.FormatInt(int64(total), 10)
+		r["tool-breakdown"] = breakdown
+	}
 	return r
+}
+
+// addToolUses counts tool_use blocks in an assistant message.
+func (a *lastResultAccumulator) addToolUses(m map[string]any) {
+	msg, ok := m["message"].(map[string]any)
+	if !ok {
+		return
+	}
+	blocks, ok := msg["content"].([]any)
+	if !ok {
+		return
+	}
+	for _, raw := range blocks {
+		block, ok := raw.(map[string]any)
+		if !ok || block["type"] != "tool_use" {
+			continue
+		}
+		name, _ := block["name"].(string)
+		if name == "" {
+			name = "unknown"
+		}
+		if a.toolCounts == nil {
+			a.toolCounts = make(map[string]int)
+		}
+		a.toolCounts[name]++
+	}
+}
+
+// toolSummary returns the total tool calls and a name=count breakdown, sorted by
+// name so the output is stable across runs.
+func (a *lastResultAccumulator) toolSummary() (int, string) {
+	if len(a.toolCounts) == 0 {
+		return 0, ""
+	}
+	names := make([]string, 0, len(a.toolCounts))
+	total := 0
+	for name, n := range a.toolCounts {
+		names = append(names, name)
+		total += n
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	for _, name := range names {
+		parts = append(parts, name+"="+strconv.Itoa(a.toolCounts[name]))
+	}
+	return total, strings.Join(parts, ",")
 }
 
 // sumAccumulator adds per-event input/output token counts as the stream is
@@ -212,6 +284,9 @@ func extractClaudeCode(m map[string]any) map[string]string {
 	result := make(map[string]string)
 	if v, ok := m["total_cost_usd"]; ok {
 		result["cost-usd"] = formatNumber(v)
+	}
+	if v, ok := m["num_turns"]; ok {
+		result["num-turns"] = formatNumber(v)
 	}
 	if usage, ok := m["usage"].(map[string]any); ok {
 		if v, ok := usage["input_tokens"]; ok {
@@ -261,6 +336,81 @@ func extractCursor(m map[string]any) map[string]string {
 	}
 	if resp, ok := m["result"].(string); ok && resp != "" {
 		result["response"] = base64.StdEncoding.EncodeToString([]byte(resp))
+	}
+	if len(result) == 0 {
+		return nil
+	}
+	return result
+}
+
+// grokAccumulator keeps the most recent line that carries a top-level
+// "usage" object and, at EOF, extracts token counts, cost, and the response
+// text from it. The grok CLI's `--output-format json` prints a single JSON
+// object carrying "usage"/"text"/"total_cost_usd"; its `streaming-json`
+// form ends with a `type:"end"` line that also carries "usage". Matching on
+// the presence of the usage object handles either shape, and the response
+// "text" (present on the single json object, and on `type:"text"` lines in
+// the streaming form) is tracked separately.
+//
+// Field names were verified against the bundled grok 1.0.30 docs
+// (~/.grok/docs/user-guide/14-headless-mode.md). The token/cost VALUES were
+// NOT verified against a live run (no XAI_API_KEY was available at build
+// time); revisit if a real capture disagrees.
+type grokAccumulator struct {
+	last     map[string]any
+	response string
+}
+
+func (a *grokAccumulator) addLine(line []byte) {
+	m := parseLine(line)
+	if m == nil {
+		return
+	}
+	if _, ok := m["usage"].(map[string]any); ok {
+		a.last = m
+	}
+	if resp, ok := m["text"].(string); ok && resp != "" {
+		a.response = resp
+	}
+}
+
+func (a *grokAccumulator) result() map[string]string {
+	if a.last == nil && a.response == "" {
+		return nil
+	}
+	var r map[string]string
+	if a.last != nil {
+		r = extractGrok(a.last)
+	}
+	if a.response != "" {
+		if r == nil {
+			r = make(map[string]string)
+		}
+		if _, ok := r["response"]; !ok {
+			r["response"] = base64.StdEncoding.EncodeToString([]byte(a.response))
+		}
+	}
+	return r
+}
+
+// extractGrok reads token counts and cost from a grok headless JSON object
+// {"usage":{"input_tokens":N,"output_tokens":N,...},"total_cost_usd":N,...}.
+// input_tokens/output_tokens are the uncached prompt/response counts, matching
+// claude-code's convention (cache buckets live under separate keys and are not
+// summed here). Field names are doc-verified; totals are UNVERIFIED against a
+// live run — see grokAccumulator.
+func extractGrok(m map[string]any) map[string]string {
+	result := make(map[string]string)
+	if v, ok := m["total_cost_usd"]; ok {
+		result["cost-usd"] = formatNumber(v)
+	}
+	if usage, ok := m["usage"].(map[string]any); ok {
+		if v, ok := usage["input_tokens"]; ok {
+			result["input-tokens"] = formatNumber(v)
+		}
+		if v, ok := usage["output_tokens"]; ok {
+			result["output-tokens"] = formatNumber(v)
+		}
 	}
 	if len(result) == 0 {
 		return nil

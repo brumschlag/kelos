@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	neturl "net/url"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -218,6 +220,122 @@ func (r *GitHubReporter) UpdateComment(ctx context.Context, commentID int64, bod
 	return nil
 }
 
+type labelResponse struct {
+	Name string `json:"name"`
+}
+
+type addLabelsRequest struct {
+	Labels []string `json:"labels"`
+}
+
+// RemoveLabel removes a label from a GitHub issue or pull request.
+//
+// A 404 is reported as success. GitHub answers 404 when the label is not on the
+// issue, which is the desired end state, so the call is idempotent and safe to
+// repeat — and repeating is normal here, because the reporter can re-run for the
+// same phase after a controller restart or a failed annotation persist. Any
+// other non-2xx status IS returned as an error: folding a 403 into success would
+// hide a missing Issues:write scope, i.e. hide exactly the leak this method
+// exists to close.
+func (r *GitHubReporter) RemoveLabel(ctx context.Context, number int, label string) error {
+	url := fmt.Sprintf("%s/repos/%s/%s/issues/%d/labels/%s",
+		r.baseURL(), r.Owner, r.Repo, number, neturl.PathEscape(label))
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, url, nil)
+	if err != nil {
+		return fmt.Errorf("creating request: %w", err)
+	}
+	r.setHeaders(req)
+
+	resp, err := r.httpClient().Do(req)
+	if err != nil {
+		return fmt.Errorf("removing label %q from #%d: %w", label, number, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("GitHub API returned status %d removing label %q from #%d: %s",
+			resp.StatusCode, label, number, string(errBody))
+	}
+
+	return nil
+}
+
+// AddLabels adds labels to a GitHub issue or pull request. Adding a label that
+// is already present is a no-op on GitHub's side, so this is idempotent too.
+// An empty list spends no API call.
+func (r *GitHubReporter) AddLabels(ctx context.Context, number int, labels []string) error {
+	if len(labels) == 0 {
+		return nil
+	}
+
+	url := fmt.Sprintf("%s/repos/%s/%s/issues/%d/labels", r.baseURL(), r.Owner, r.Repo, number)
+
+	payload, err := json.Marshal(addLabelsRequest{Labels: labels})
+	if err != nil {
+		return fmt.Errorf("marshalling labels: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("creating request: %w", err)
+	}
+	r.setHeaders(req)
+
+	resp, err := r.httpClient().Do(req)
+	if err != nil {
+		return fmt.Errorf("adding labels %v to #%d: %w", labels, number, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("GitHub API returned status %d adding labels %v to #%d: %s",
+			resp.StatusCode, labels, number, string(errBody))
+	}
+
+	return nil
+}
+
+// ListLabels returns the names of the labels currently on a GitHub issue or
+// pull request.
+func (r *GitHubReporter) ListLabels(ctx context.Context, number int) ([]string, error) {
+	url := fmt.Sprintf("%s/repos/%s/%s/issues/%d/labels?per_page=100", r.baseURL(), r.Owner, r.Repo, number)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("creating request: %w", err)
+	}
+	r.setHeaders(req)
+
+	resp, err := r.httpClient().Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("listing labels on #%d: %w", number, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return nil, fmt.Errorf("GitHub API returned status %d listing labels on #%d: %s",
+			resp.StatusCode, number, string(errBody))
+	}
+
+	var payload []labelResponse
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return nil, fmt.Errorf("decoding labels response: %w", err)
+	}
+
+	names := make([]string, 0, len(payload))
+	for _, l := range payload {
+		names = append(names, l.Name)
+	}
+	return names, nil
+}
+
 // resolveToken returns the current GitHub token. When TokenFunc is set it
 // is called to resolve the token dynamically. Falls back to the static
 // Token field.
@@ -246,7 +364,78 @@ func FormatSucceededComment(taskName string) string {
 	return fmt.Sprintf("🤖 **Kelos Task Status**\n\nTask `%s` has **succeeded**. ✅", taskName)
 }
 
-// FormatFailedComment returns the comment body for a failed task.
-func FormatFailedComment(taskName string) string {
-	return fmt.Sprintf("🤖 **Kelos Task Status**\n\nTask `%s` has **failed**. ❌", taskName)
+// maxFailureCauseChars caps how much of the agent's final message a failed
+// status comment quotes.
+const maxFailureCauseChars = 1500
+
+// secretPatterns match common credential formats. The agent's final message
+// is agent-authored text and may echo credentials it saw, so it is redacted
+// before being posted.
+// Only sk- keys require a word boundary, so text like "task-management-..."
+// is not redacted; the other prefixes are distinctive enough to match even
+// when glued to surrounding text.
+var secretPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{20,}`),
+	regexp.MustCompile(`github_pat_[A-Za-z0-9_]{20,}`),
+	regexp.MustCompile(`(?:AKIA|ASIA)[0-9A-Z]{16}`),
+	regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{20,}`),
+	regexp.MustCompile(`xox[abposr]-[A-Za-z0-9-]{10,}`),
+}
+
+func redactSecrets(s string) string {
+	for _, re := range secretPatterns {
+		s = re.ReplaceAllString(s, "[REDACTED]")
+	}
+	return s
+}
+
+// FormatFailedComment returns the comment body for a failed task. It quotes
+// the agent's final message (the base64 "response" result) as the cause,
+// redacted and truncated, plus the cost when reported. When no response was
+// captured it says so and includes the controller's status message instead.
+func FormatFailedComment(taskName, statusMessage string, results map[string]string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "🤖 **Kelos Task Status**\n\nTask `%s` has **failed**. ❌", taskName)
+
+	if response := strings.TrimSpace(decodeResponse(results["response"])); response != "" {
+		response = redactSecrets(response)
+		runes := []rune(response)
+		truncated := len(runes) > maxFailureCauseChars
+		if truncated {
+			response = string(runes[:maxFailureCauseChars])
+		}
+		fence := codeFence(response)
+		fmt.Fprintf(&b, "\n\n**Cause** (final agent message):\n\n%stext\n%s\n%s", fence, response, fence)
+		if truncated {
+			fmt.Fprintf(&b, "\n\n_Truncated: showing the first %d of %d characters._", maxFailureCauseChars, len(runes))
+		}
+	} else {
+		b.WriteString("\n\nNo agent response was captured for this run.")
+		if msg := strings.TrimSpace(statusMessage); msg != "" {
+			fmt.Fprintf(&b, "\n\n**Controller status:** %s", redactSecrets(msg))
+		}
+	}
+
+	if cost, err := strconv.ParseFloat(results["cost-usd"], 64); err == nil {
+		fmt.Fprintf(&b, "\n\n**Cost:** $%.2f", cost)
+	}
+	return b.String()
+}
+
+// codeFence returns a backtick fence longer than any backtick run in s, so s
+// cannot close the fence and inject markdown (mentions, links) into the
+// comment.
+func codeFence(s string) string {
+	longest, run := 0, 0
+	for _, r := range s {
+		if r == '`' {
+			run++
+			if run > longest {
+				longest = run
+			}
+		} else {
+			run = 0
+		}
+	}
+	return strings.Repeat("`", max(3, longest+1))
 }

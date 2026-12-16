@@ -42,3 +42,7 @@ CLAUDE.local.md
 
 # Superpowers planning artifacts
 docs/superpowers/
+
+# Python bytecode (deploy/pilot/beads_reaper_test.py runs under make verify)
+__pycache__/
+*.pyc

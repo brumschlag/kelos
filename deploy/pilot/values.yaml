@@ -1,0 +1,80 @@
+# Helm values for the kelos-pilot deployment on software-engineering EKS.
+#
+# Only the images built from this fork are overridden. The agent images Foreman
+# does not use (codex, gemini, opencode, cursor) and the spawner, session-runtime
+# and ghproxy images stay on upstream.
+#
+# The image tag is NOT set globally: `--version` supplies the tag for every image,
+# so bumping it would send upstream images to a tag that does not exist. The two
+# fork images carry fully-qualified tags instead, which the controller passes
+# through unchanged (cmd/kelos-controller/main.go imageForVersion).
+#
+# The fork images no longer all share one tag. claude-code and the worker
+# runner stay on v0.55.0-pilot1 -- cut from the same commit and deployed
+# together -- while the controller and grok were rebuilt independently and
+# carry their own tags: the controller at 0a4d731-amd64 (the integration
+# commit that brought grok onto this branch) and grok at 1.0.30-litellm1
+# (Keycloak-M2M -> LiteLLM -> Bedrock auth). Each still carries a
+# fully-qualified tag the controller passes through unchanged, so bumping one
+# never points the others -- or the upstream images -- at a tag that does not
+# exist.
+
+crds:
+  # Applied separately with --force-conflicts: upstream kelos owns spec.versions
+  # as a server-side-apply field manager, so a plain apply is rejected.
+  install: false
+
+# The cluster is mixed-architecture: 10 amd64 nodes plus 2 arm64 Graviton
+# (c6g.large, added 2026-08-30). The fork images are built amd64-only, so a pod
+# landing on a Graviton node dies with `exec format error`. Pin the workloads
+# this chart renders -- the controller Deployment and the telemetry CronJob.
+#
+# Agent pods are not rendered by the chart and are pinned separately, through
+# podOverrides.nodeSelector on the WorkerPool in workloads.yaml and on the
+# Session in session.yaml.
+#
+# Note the live inpulse-issues TaskSpawner uses a different selector for its own
+# Tasks, `workload: agents`, steering them to a dedicated agent nodepool. Those
+# nodes are all amd64 today, so its Tasks are safe by accident rather than by
+# constraint; adding kubernetes.io/arch=amd64 alongside it would make that
+# explicit. That spawner is a live object and is not defined in this directory.
+#
+# The alternative is publishing multi-arch images, which would let these
+# workloads use the Graviton capacity. Until then this is a real constraint:
+# kelos cannot schedule onto 2 of the 12 nodes.
+nodeSelector:
+  kubernetes.io/arch: amd64
+
+controllerImage: 565715328522.dkr.ecr.us-east-1.amazonaws.com/kelos-controller
+# Tagged separately from image.tag so --version stays on the upstream release.
+controllerImageTag: 0a4d731-amd64
+image:
+  # Stays on the upstream release tag. It feeds --version, which supplies the tag
+  # for every image not overridden below, so a fork tag here would point the
+  # upstream images (codex, gemini, spawner, ...) at a tag that does not exist.
+  tag: v0.55.0
+  pullPolicy: IfNotPresent
+
+# Carries the tool_use stream parsing that reports tool-calls/tool-breakdown.
+claudeCodeImage: 565715328522.dkr.ecr.us-east-1.amazonaws.com/claude-code:v0.55.0-pilot1
+
+# Grok CLI agent image. Routes grok through Keycloak-M2M -> LiteLLM -> Bedrock
+# (grok/get-token.py + entrypoint) rather than a direct xAI key. The controller
+# passes this through unchanged as --grok-image (chart wires .Values.grokImage).
+grokImage: 565715328522.dkr.ecr.us-east-1.amazonaws.com/grok:1.0.30-litellm1
+
+workerRunner:
+  # Carries preCommands + postCommands.
+  image: 565715328522.dkr.ecr.us-east-1.amazonaws.com/kelos-worker-runner:v0.55.0-pilot1
+
+sessionRuntime:
+  # Pinned rather than left on the chart default, which is an unqualified
+  # repository resolving to :latest. Every other image here is pinned, and the
+  # session runtime is the one component that would otherwise drift out from
+  # under the pinned controller on any node that re-pulls.
+  #
+  # Upstream only, deliberately: the fork changes nothing in the session runtime,
+  # and this image is not mirrored to ECR. That makes it the one image the pilot
+  # pulls from ghcr.io at Session start, which is unproven on this cluster —
+  # verify the first Session pod pulls before relying on it.
+  image: ghcr.io/kelos-dev/kelos-session-runtime:v0.55.0

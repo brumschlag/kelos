@@ -174,6 +174,7 @@ func TestRender_VersionOverride(t *testing.T) {
 		"--gemini-image=ghcr.io/kelos-dev/gemini",
 		"--opencode-image=ghcr.io/kelos-dev/opencode",
 		"--cursor-image=ghcr.io/kelos-dev/cursor",
+		"--grok-image=ghcr.io/kelos-dev/grok",
 		"--spawner-image=ghcr.io/kelos-dev/kelos-spawner",
 		"--worker-runner-image=ghcr.io/kelos-dev/kelos-worker-runner",
 		"--session-runtime-image=ghcr.io/kelos-dev/kelos-session-runtime",
@@ -201,6 +202,118 @@ func TestRender_TaggedManagedImageOverride(t *testing.T) {
 	if !strings.Contains(string(data), "--session-runtime-image=example.com/session-runtime:custom") {
 		t.Error("expected tagged Session runtime image override to remain unchanged")
 	}
+}
+
+// controllerImageTag exists so a fork can ship its own controller build while
+// image.tag stays on the upstream release that supplies every other image's tag.
+// Every workload running the controller binary must honor it: a consumer that
+// falls back to image.tag pulls a fork-registry image at a tag the fork never
+// pushed, which fails only at runtime as ImagePullBackOff.
+func TestRender_ControllerImageTagAppliesToEveryControllerWorkload(t *testing.T) {
+	const forkImage = "example.com/fork/kelos-controller"
+	data, err := Render(manifests.ChartFS, map[string]interface{}{
+		"controllerImage":    forkImage,
+		"controllerImageTag": "v1.2.3-fork",
+		"image":              map[string]interface{}{"tag": "v1.2.3"},
+	})
+	if err != nil {
+		t.Fatalf("rendering chart: %v", err)
+	}
+	if strings.Contains(string(data), forkImage+":v1.2.3\n") {
+		t.Errorf("a workload rendered %s:v1.2.3, but controllerImageTag requested v1.2.3-fork", forkImage)
+	}
+	if !strings.Contains(string(data), forkImage+":v1.2.3-fork") {
+		t.Errorf("expected %s:v1.2.3-fork in the rendered output", forkImage)
+	}
+}
+
+// A mixed-architecture cluster needs the control plane constrained to the
+// architecture its images are built for, and there is no other way to express
+// that: podOverrides.nodeSelector covers agent pods, but the controller
+// Deployment and the telemetry CronJob are rendered by this chart. Both run the
+// controller image, so both must honor the same scheduling values.
+func TestRender_ControllerSchedulingAppliesToEveryControllerWorkload(t *testing.T) {
+	data, err := Render(manifests.ChartFS, map[string]interface{}{
+		"nodeSelector": map[string]interface{}{"kubernetes.io/arch": "amd64"},
+		"tolerations": []interface{}{
+			map[string]interface{}{
+				"key":      "workload",
+				"operator": "Equal",
+				"value":    "control",
+				"effect":   "NoSchedule",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("rendering chart: %v", err)
+	}
+
+	workloads := map[string]string{
+		"Deployment": "kelos-controller-manager",
+		"CronJob":    "kelos-telemetry",
+	}
+	for kind, name := range workloads {
+		spec := podSpecOf(t, data, kind, name)
+		if spec == nil {
+			t.Fatalf("%s %s not found in rendered output", kind, name)
+		}
+		sel, _ := spec["nodeSelector"].(map[string]interface{})
+		if sel["kubernetes.io/arch"] != "amd64" {
+			t.Errorf("%s %s nodeSelector = %v, want kubernetes.io/arch=amd64", kind, name, spec["nodeSelector"])
+		}
+		if tol, _ := spec["tolerations"].([]interface{}); len(tol) != 1 {
+			t.Errorf("%s %s tolerations = %v, want exactly one", kind, name, spec["tolerations"])
+		}
+	}
+}
+
+// TestRender_ControllerSchedulingOmittedByDefault guards the opposite direction:
+// an unset value must not render an empty key, which would otherwise replace a
+// scheduling decision made elsewhere with a no-op field.
+func TestRender_ControllerSchedulingOmittedByDefault(t *testing.T) {
+	data, err := Render(manifests.ChartFS, nil)
+	if err != nil {
+		t.Fatalf("rendering chart: %v", err)
+	}
+	for kind, name := range map[string]string{
+		"Deployment": "kelos-controller-manager",
+		"CronJob":    "kelos-telemetry",
+	} {
+		spec := podSpecOf(t, data, kind, name)
+		if spec == nil {
+			t.Fatalf("%s %s not found in rendered output", kind, name)
+		}
+		for _, key := range []string{"nodeSelector", "tolerations", "affinity"} {
+			if _, exists := spec[key]; exists {
+				t.Errorf("%s %s rendered %s with no value set", kind, name, key)
+			}
+		}
+	}
+}
+
+// podSpecOf returns the pod spec of the named workload from a rendered
+// multi-document manifest, reaching through the CronJob's nested job template.
+func podSpecOf(t *testing.T, data []byte, kind, name string) map[string]interface{} {
+	t.Helper()
+	for _, doc := range strings.Split(string(data), "\n---\n") {
+		var obj map[string]interface{}
+		if err := sigyaml.Unmarshal([]byte(doc), &obj); err != nil || obj == nil {
+			continue
+		}
+		meta, _ := obj["metadata"].(map[string]interface{})
+		if obj["kind"] != kind || meta["name"] != name {
+			continue
+		}
+		spec, _ := obj["spec"].(map[string]interface{})
+		if kind == "CronJob" {
+			jt, _ := spec["jobTemplate"].(map[string]interface{})
+			spec, _ = jt["spec"].(map[string]interface{})
+		}
+		tmpl, _ := spec["template"].(map[string]interface{})
+		podSpec, _ := tmpl["spec"].(map[string]interface{})
+		return podSpec
+	}
+	return nil
 }
 
 func TestRender_PullPolicy(t *testing.T) {

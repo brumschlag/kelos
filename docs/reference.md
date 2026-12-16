@@ -21,7 +21,7 @@ Exactly one execution source is required: `spec.worker` (preferred), `spec.worke
 | `spec.branch` | Git branch to work on. Unless `spec.concurrency` is set, the Task joins the concurrency group `<workspace>:<branch>`, so only one such Task with the same workspace and branch runs at a time. Not supported with `workerPoolRef` | No |
 | `spec.concurrency.group` | Concurrency group for the Task (1–256 characters). At most one Task per group runs at a time within a namespace; the others wait in the `Waiting` phase in creation order. Setting a group replaces the default `<workspace>:<branch>` group, so a Task that only reads the branch (for example a PR reviewer) can use a group of its own to neither wait for nor block Tasks that push to it. Omit `spec.concurrency` to use the default group when `spec.branch` is set, or no group when it is not. An explicit group equal to a default group, such as `my-workspace:main`, shares that branch's lock. Not supported with `workerPoolRef` | No |
 | `spec.ttlSecondsAfterFinished` | Auto-delete task after N seconds (0 for immediate) | No |
-| `spec.podFailurePolicy` | Kubernetes Job pod failure policy copied to `Job.spec.podFailurePolicy`. If omitted, Kelos leaves it unset and Kubernetes default Job failure handling applies | No |
+| `spec.podFailurePolicy` | Kubernetes Job pod failure policy copied to `Job.spec.podFailurePolicy`, replacing the controller default. If omitted, Kelos applies the controller default policy (see [Task Pod Failure Policy](#task-pod-failure-policy)) | No |
 | `spec.podOverrides` | **(Deprecated)** Pod customization — use `spec.worker.podOverrides` instead | Legacy |
 | `spec.podOverrides.labels` | Additional labels to apply to the Job and its Pod. Merged with built-in labels; built-in labels take precedence on conflict | No |
 | `spec.podOverrides.resources` | CPU/memory requests and limits for the agent container | No |
@@ -50,7 +50,25 @@ If an existing manifest uses a user volume name such as `kelos-cache`, rename th
 
 `spec.podFailurePolicy` accepts Kubernetes Job `podFailurePolicy` rules except `FailIndex`, which only applies to indexed Jobs and is rejected for Kelos Task Jobs. Kelos copies the field as a complete policy; it does not merge in default rules. Rule order matters because Kubernetes stops evaluating after the first match.
 
-When the field is omitted, Kelos leaves `Job.spec.podFailurePolicy` unset. To ignore infrastructure disruptions while still failing the Job on non-zero container exits, set the policy explicitly:
+When the field is omitted, Kelos applies a default policy so that an agent container killed at its memory limit (`OOMKilled`, exit 137) or stopped by SIGTERM (exit 143, e.g. the `kelos-capture` autocompact-thrash stop) fails the Task immediately instead of being retried with the same limits:
+
+```yaml
+podFailurePolicy:
+  rules:
+    - action: Ignore
+      onPodConditions:
+        - type: DisruptionTarget
+          status: "True"
+    - action: FailJob
+      onExitCodes:
+        containerName: kelos-agent
+        operator: In
+        values: [137, 143]
+```
+
+Pod disruptions (preemption, eviction, node drain) do not count against the Job's backoff limit, and other agent exit codes, as well as failures of init or extra containers, still follow the backoff limit. The Task's failure message states the exit code, termination reason, agent memory limit, and attempt count. Configure the exit codes with the controller flag `--agent-fail-fast-exit-codes` (default `137,143`); set it to an empty value to leave `Job.spec.podFailurePolicy` unset for Tasks that omit the field.
+
+To ignore infrastructure disruptions while failing the Job on any non-zero container exit, set the policy explicitly:
 
 ```yaml
 spec:
@@ -139,6 +157,7 @@ format, selected by `Task.spec.type` and `Task.spec.credentials.type`.
 | `gemini` | `api-key` or `oauth` | `GEMINI_API_KEY` |
 | `opencode` | `api-key` or `oauth` | `OPENCODE_API_KEY` |
 | `cursor` | `api-key` or `oauth` | `CURSOR_API_KEY` |
+| `grok` | `api-key` | `XAI_API_KEY` |
 
 Example for `claude-code` with an API key:
 
@@ -192,7 +211,7 @@ the refreshed value on their next sync and are not supported.
 
 | Field | Description | Required |
 |-------|-------------|----------|
-| `worker.type` | Agent type (`claude-code`, `codex`, `gemini`, `opencode`, or `cursor`) | Yes for inline Task execution (CEL-enforced) |
+| `worker.type` | Agent type (`claude-code`, `codex`, `gemini`, `opencode`, `cursor`, or `grok`) | Yes for inline Task execution (CEL-enforced) |
 | `worker.credentials.type` | `api-key`, `oauth`, or `none` | Yes for inline Task execution (CEL-enforced) |
 | `worker.credentials.secretRef.name` | Secret name (not required when `type` is `none`) | Conditional |
 | `worker.model` | Model override passed as `KELOS_MODEL` | No |
@@ -1630,7 +1649,29 @@ bundled skills. Reading an AgentConfig through `kelos.dev/v1alpha1` omits
 | `spec.when.githubIssues.priorityLabels` | Priority-order labels for task selection when `maxConcurrency` is set; index 0 is highest priority | No |
 | `spec.when.githubIssues.reporting.enabled` | **Deprecated:** use `reporting.comments`. Posts status comments back to the GitHub issue using `PerTask` mode | No |
 | `spec.when.githubIssues.reporting.comments.mode` | Enables status comments back to the GitHub issue. `PerTask` (default) creates one comment for each Task; `Sticky` maintains one comment per TaskSpawner and issue across Tasks | No |
+| `spec.when.githubIssues.onSuccess.removeLabels` | Labels removed from the issue when its Task **succeeds**. Set this to the trigger label to make an opt-in trigger one-shot — see the note below. Requires reporting to be enabled | No |
+| `spec.when.githubIssues.onFailure.maxAttempts` | Failures retried before the issue is marked blocked (default `3`). `0` disables the ceiling and restores unbounded retries | No |
+| `spec.when.githubIssues.onFailure.attemptLabelPrefix` | Prefix for the per-failure attempt label; the attempt number is appended (default `kelos-attempt-`) | No |
+| `spec.when.githubIssues.onFailure.blockedLabel` | Label applied once `maxAttempts` is exhausted (default `kelos-blocked`). Does **not** by itself stop discovery — add it to `excludeLabels` too | No |
+| `spec.when.githubIssues.onFailure.removeLabels` | Labels removed once `maxAttempts` is exhausted. Set this to the trigger label: removing it is what actually ends rediscovery | No |
 | `spec.when.githubIssues.pollInterval` | Per-source poll interval (e.g., `"30s"`, `"5m"`). Defaults to `5m` when omitted | No |
+
+> **A trigger label with no exit control re-runs work indefinitely.** A label in
+> `githubIssues.labels` is permanent, but the only thing preventing a completed
+> issue from being spawned again is the existence of its Task object — which
+> `taskTemplate.ttlSecondsAfterFinished` deletes. The trigger therefore outlives
+> the record of the work, and the issue re-runs on the TTL period, for ever. Set
+> `onSuccess.removeLabels` to the trigger label so it comes off when the work
+> lands. Keeping it on *failure* is a reasonable choice — that is what allows a
+> retry — but only alongside `onFailure`, or an issue that fails structurally
+> burns an agent run every TTL period with no ceiling.
+>
+> Both are applied by the reporter, so `reporting` must be enabled; and like every
+> reporting annotation they are stamped at Task **creation** time, so enabling them
+> covers **no** Task already in flight. Expect a one-cycle tail: in-flight Tasks
+> finish with their trigger label still on and are rediscovered one final time. The
+> Task spawned after them carries the policy and is the last.
+
 | `spec.when.githubPullRequests.repo` | Override repository to poll for PRs (in `owner/repo` format or full URL); defaults to workspace repo URL | No |
 | `spec.when.githubPullRequests.labels` | Filter pull requests by labels | No |
 | `spec.when.githubPullRequests.excludeLabels` | Exclude pull requests with these labels | No |
@@ -1741,7 +1782,7 @@ bundled skills. Reading an AgentConfig through `kelos.dev/v1alpha1` omits
 | `spec.taskTemplate.concurrency.group` | Go template rendered into spawned Tasks' `Task.spec.concurrency.group` (same variables as `branch`, e.g., `pr-{{.Number}}-review`). Give spawners whose Tasks only read the branch (for example PR reviewers) a group of their own so they neither wait for nor block Tasks that push to it. A group that renders empty or longer than 256 characters fails Task creation. Not supported with `workerPoolRef` | No |
 | `spec.taskTemplate.nameTemplate` | Go text/template for the spawned Task's name (overrides the default naming below). The rendered value is lowercased, sanitized to a valid resource name, and truncated to 63 characters. Use a deterministic template (e.g. `{{.Number}}`) to deduplicate Tasks: work items that render to the same name reuse the existing Task instead of creating a duplicate — the recommended way to avoid duplicate Tasks from multiple GitHub webhook deliveries for the same pull request. Names must be unique across the whole namespace; a collision with a Task owned by a different TaskSpawner (or any unrelated Task) is an error, not deduplication (see [Generated Task Names](#generated-task-names)). Keep the identifying part within the first 63 characters. `.Context.NAME` is not available to `nameTemplate` on any source — a Task's identity must not depend on mutable external data | No |
 | `spec.taskTemplate.ttlSecondsAfterFinished` | Auto-delete spawned tasks after N seconds | No |
-| `spec.taskTemplate.podFailurePolicy` | Kubernetes Job pod failure policy copied to spawned Tasks as `Task.spec.podFailurePolicy` | No |
+| `spec.taskTemplate.podFailurePolicy` | Kubernetes Job pod failure policy copied to spawned Tasks as `Task.spec.podFailurePolicy`. If omitted, spawned Tasks get the controller default policy (see [Task Pod Failure Policy](#task-pod-failure-policy)) | No |
 | `spec.taskTemplate.podOverrides` | **(Deprecated)** Pod customization — use `taskTemplate.worker.podOverrides` instead | Legacy |
 | `spec.taskTemplate.metadata.labels` | Labels merged into spawned Tasks; values support the same Go template variables as `branch`/`promptTemplate`; `kelos.dev/taskspawner` and, when `spec.credentials` is configured, `kelos.dev/spawner-credential` are reserved and override conflicting user values | No |
 | `spec.taskTemplate.metadata.annotations` | Annotations merged into spawned Tasks; values support the same Go template variables as `branch`/`promptTemplate`; source annotations (e.g. `kelos.dev/source-kind`) are applied after rendering and override conflicting user values | No |
@@ -2364,7 +2405,7 @@ The `token` and `githubApp` fields are mutually exclusive. If both `name` and `r
 
 | Field | Description |
 |-------|-------------|
-| `type` | Default agent type (`claude-code`, `codex`, `gemini`, `opencode`, or `cursor`) |
+| `type` | Default agent type (`claude-code`, `codex`, `gemini`, `opencode`, `cursor`, or `grok`) |
 | `model` | Default model override |
 | `effort` | Default agent reasoning effort |
 | `namespace` | Default Kubernetes namespace |

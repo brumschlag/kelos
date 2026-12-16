@@ -238,7 +238,7 @@ type PodOverrides struct {
 type WorkerSpec struct {
 	// Type specifies the agent type (e.g., claude-code).
 	// +optional
-	// +kubebuilder:validation:Enum=claude-code;codex;gemini;opencode;cursor;""
+	// +kubebuilder:validation:Enum=claude-code;codex;gemini;opencode;cursor;grok;""
 	Type string `json:"type,omitempty"`
 
 	// Credentials specifies how to authenticate with the agent.
@@ -310,7 +310,7 @@ type TaskSpec struct {
 	//
 	// Deprecated: use spec.worker.type instead.
 	// +optional
-	// +kubebuilder:validation:Enum=claude-code;codex;gemini;opencode;cursor;""
+	// +kubebuilder:validation:Enum=claude-code;codex;gemini;opencode;cursor;grok;""
 	Type string `json:"type,omitempty"`
 
 	// Prompt is the task prompt to send to the agent.
@@ -365,6 +365,53 @@ type TaskSpec struct {
 	// +optional
 	DependsOn []string `json:"dependsOn,omitempty"`
 
+	// EnvOverrides sets additional environment variables for this Task's agent
+	// process only.
+	//
+	// This is the per-Task environment channel for pooled Tasks. A worker pod is
+	// long-lived and serves many Tasks, so pod-level env cannot hold a per-Task
+	// value, and podOverrides is unavailable alongside workerPoolRef because it
+	// mutates the pool's shared pod template. These values are applied by the
+	// worker-runner as it assembles the environment for a single agent
+	// invocation, so they take effect without restarting the worker.
+	//
+	// Values are literals only; referencing a Secret or ConfigMap key is
+	// rejected, because the worker resolves this environment itself and a
+	// reference would otherwise be silently dropped. Names reserved by Kelos (the
+	// KELOS_ prefix and the GitHub token variables) are ignored, so a Task cannot
+	// spoof its own identity or the refreshed credentials.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:XValidation:rule="self.all(e, !has(e.valueFrom))",message="envOverrides values must be literals; valueFrom is not supported because the worker resolves this environment itself"
+	EnvOverrides []corev1.EnvVar `json:"envOverrides,omitempty"`
+
+	// PreCommands are exec-form commands run by the worker-runner before the
+	// agent starts, in the workspace directory, with the same per-Task
+	// environment as the agent.
+	//
+	// A pooled worker's workspace persists across every Task it serves, so a
+	// scheduler that needs to attribute changes to one Task must record a marker
+	// before the agent runs. A non-zero exit fails the Task without starting the
+	// agent, because proceeding would produce a result attributed to the wrong
+	// Task.
+	// +optional
+	PreCommands [][]string `json:"preCommands,omitempty"`
+
+	// PostCommands are exec-form commands run by the worker-runner after the
+	// agent exits, in the workspace directory, with the same per-Task
+	// environment as the agent.
+	//
+	// An external scheduler consuming a Task's output needs the result off the
+	// pod before it is reclaimed, and asking the agent to run the transfer as its
+	// last act is unreliable: it depends on the model following an exact
+	// instruction and costs a turn. This runs in the runtime instead.
+	//
+	// A non-zero exit fails the Task, because a silently skipped transfer is
+	// indistinguishable from an agent that changed nothing.
+	// +optional
+	PostCommands [][]string `json:"postCommands,omitempty"`
+
 	// Branch is the git branch this Task works on. When set, an init
 	// container checks out this branch before the agent starts. Unless
 	// Concurrency is set, the Task joins the concurrency group
@@ -403,8 +450,12 @@ type TaskSpec struct {
 	TTLSecondsAfterFinished *int32 `json:"ttlSecondsAfterFinished,omitempty"`
 
 	// PodFailurePolicy specifies how failed pods affect the backing Job's
-	// retry accounting. If unset, Kelos leaves Job.spec.podFailurePolicy unset
-	// and Kubernetes default Job handling applies.
+	// retry accounting. When set, it replaces the controller default. If
+	// unset, Kelos applies the controller default: disruptions are ignored and
+	// the Job fails without a retry when the agent container exits with one
+	// of the controller's --agent-fail-fast-exit-codes (default 137,143). If
+	// that flag is empty, Job.spec.podFailurePolicy is left unset and
+	// Kubernetes default Job handling applies.
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="self.rules.all(r, r.action != 'FailIndex')",message="podFailurePolicy.rules[].action FailIndex is not supported for Task Jobs"
 	PodFailurePolicy *batchv1.PodFailurePolicy `json:"podFailurePolicy,omitempty"`
