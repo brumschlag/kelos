@@ -3535,3 +3535,171 @@ func TestBuildSource_BeadsClaim(t *testing.T) {
 		t.Error("Claim must stay nil when not configured")
 	}
 }
+
+// closingSource is a fakeSource that also implements source.MergeCloser.
+type closingSource struct {
+	fakeSource
+	got      []source.CloseCandidate
+	outcomes func(source.CloseCandidate) source.CloseOutcome
+}
+
+func (c *closingSource) CloseMerged(_ context.Context, cands []source.CloseCandidate) []source.CloseOutcome {
+	c.got = append(c.got, cands...)
+	var out []source.CloseOutcome
+	for _, cand := range cands {
+		o := c.outcomes(cand)
+		o.Key, o.BeadID = cand.Key, cand.BeadID
+		out = append(out, o)
+	}
+	return out
+}
+
+func beadTask(name string, phase kelos.TaskPhase, annotations map[string]string, outputs ...string) kelos.Task {
+	isController := true
+	return kelos.Task{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: "default",
+			Labels:      map[string]string{"kelos.dev/taskspawner": "spawner"},
+			Annotations: annotations,
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: kelos.GroupVersion.String(), Kind: "TaskSpawner", Name: "spawner",
+				UID: types.UID("spawner-uid"), Controller: &isController,
+			}},
+		},
+		Status: kelos.TaskStatus{Phase: phase, Outputs: outputs},
+	}
+}
+
+func TestRunCycleWithSource_ClosesOnlyTerminalUnrecordedTasks(t *testing.T) {
+	ts := newTaskSpawner("spawner", "default", nil)
+	pr := "pr: https://github.com/example-org/example-repo/pull/7"
+	cl, key := setupTest(t, ts,
+		beadTask("spawner-pain-aaa", kelos.TaskPhaseSucceeded, nil, "branch: bead-pain-aaa", pr),
+		beadTask("spawner-pain-bbb", kelos.TaskPhaseRunning, nil, pr),
+		beadTask("spawner-pain-ccc", kelos.TaskPhaseSucceeded, map[string]string{beadCloseAnnotation: "closed: done"}, pr),
+		beadTask("spawner-pain-ddd", kelos.TaskPhaseFailed, nil, pr),
+	)
+	src := &closingSource{outcomes: func(c source.CloseCandidate) source.CloseOutcome {
+		return source.CloseOutcome{Action: source.CloseActionClosed, Terminal: true, Reason: "Closed by Kelos: pull request #7 merged at abc1234."}
+	}}
+
+	if err := runCycleWithSource(context.Background(), cl, key, src); err != nil {
+		t.Fatalf("runCycleWithSource() error = %v", err)
+	}
+
+	var ids []string
+	for _, c := range src.got {
+		ids = append(ids, c.BeadID)
+		if len(c.PRURLs) != 1 || c.PRURLs[0] != "https://github.com/example-org/example-repo/pull/7" {
+			t.Errorf("candidate %s PRURLs = %v", c.BeadID, c.PRURLs)
+		}
+	}
+	if strings.Join(ids, ",") != "pain-aaa,pain-ddd" {
+		t.Fatalf("candidates = %v, want [pain-aaa pain-ddd]", ids)
+	}
+
+	for _, name := range []string{"spawner-pain-aaa", "spawner-pain-ddd"} {
+		var task kelos.Task
+		if err := cl.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: name}, &task); err != nil {
+			t.Fatal(err)
+		}
+		if got := task.Annotations[beadCloseAnnotation]; !strings.HasPrefix(got, "closed: ") {
+			t.Errorf("%s annotation = %q, want a closed record", name, got)
+		}
+	}
+	var running kelos.Task
+	_ = cl.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "spawner-pain-bbb"}, &running)
+	if _, ok := running.Annotations[beadCloseAnnotation]; ok {
+		t.Error("a running Task must not be annotated")
+	}
+}
+
+func TestRunCycleWithSource_CloseRecordsOnlyTerminalOutcomesAndSurfacesErrors(t *testing.T) {
+	ts := newTaskSpawner("spawner", "default", nil)
+	pr := "pr: https://github.com/example-org/example-repo/pull/7"
+	cl, key := setupTest(t, ts,
+		beadTask("spawner-pain-aaa", kelos.TaskPhaseSucceeded, nil, pr),
+		beadTask("spawner-pain-bbb", kelos.TaskPhaseSucceeded, nil, pr),
+		beadTask("spawner-pain-ccc", kelos.TaskPhaseSucceeded, nil, pr),
+	)
+	src := &closingSource{outcomes: func(c source.CloseCandidate) source.CloseOutcome {
+		switch c.BeadID {
+		case "pain-aaa":
+			return source.CloseOutcome{Action: source.CloseActionSkipped, Terminal: false, Reason: "pull request #7 is still open"}
+		case "pain-bbb":
+			return source.CloseOutcome{Action: source.CloseActionError, Reason: "closing the bead failed", Err: errors.New("hub down")}
+		}
+		return source.CloseOutcome{Action: source.CloseActionSkipped, Terminal: true, Reason: "bead is already closed"}
+	}}
+
+	err := runCycleWithSource(context.Background(), cl, key, src)
+	if err == nil || !strings.Contains(err.Error(), "hub down") {
+		t.Fatalf("expected the close failure to surface, got %v", err)
+	}
+
+	want := map[string]string{
+		"spawner-pain-aaa": "",
+		"spawner-pain-bbb": "",
+		"spawner-pain-ccc": "skipped: bead is already closed",
+	}
+	for name, ann := range want {
+		var task kelos.Task
+		_ = cl.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: name}, &task)
+		if task.Annotations[beadCloseAnnotation] != ann {
+			t.Errorf("%s annotation = %q, want %q", name, task.Annotations[beadCloseAnnotation], ann)
+		}
+	}
+}
+
+func TestRunCycleWithSource_NonClosingSourceIsUntouched(t *testing.T) {
+	ts := newTaskSpawner("spawner", "default", nil)
+	cl, key := setupTest(t, ts, beadTask("spawner-pain-aaa", kelos.TaskPhaseSucceeded, nil, "pr: https://github.com/example-org/example-repo/pull/7"))
+	if err := runCycleWithSource(context.Background(), cl, key, &fakeSource{}); err != nil {
+		t.Fatalf("runCycleWithSource() error = %v", err)
+	}
+	var task kelos.Task
+	_ = cl.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "spawner-pain-aaa"}, &task)
+	if len(task.Annotations) != 0 {
+		t.Errorf("annotations = %v, want none", task.Annotations)
+	}
+}
+
+func TestBuildSource_BeadsCloseOnMerge(t *testing.T) {
+	maxPer := int32(5)
+	ts := &kelos.TaskSpawner{
+		ObjectMeta: metav1.ObjectMeta{Name: "spawner", Namespace: "default"},
+		Spec: kelos.TaskSpawnerSpec{
+			When: kelos.When{Beads: &kelos.Beads{
+				Remote: "https://beads.example.com:50051/beads", Database: "beads", Prefix: "pain",
+				SecretRef: kelos.SecretReference{Name: "dolt-creds"},
+				Claim:     &kelos.BeadsClaim{Actor: "kelos:example"},
+				CloseOnMerge: &kelos.BeadsCloseOnMerge{
+					Repo: "example-org/example-repo", SecretRef: kelos.SecretReference{Name: "gh"}, MaxPerCycle: &maxPer,
+				},
+			}},
+			TaskTemplate: kelos.TaskTemplate{Type: "claude-code"},
+		},
+	}
+	src, err := buildSource(context.Background(), ts, "", "", "", noToken, "", "", "", nil)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	b := src.(*source.BeadsSource)
+	if b.CloseOnMerge == nil || b.CloseOnMerge.Repo != "example-org/example-repo" || b.CloseOnMerge.MaxPerCycle != 5 {
+		t.Errorf("CloseOnMerge = %+v", b.CloseOnMerge)
+	}
+	if b.PullRequests == nil {
+		t.Error("expected a pull request client")
+	}
+
+	ts.Spec.When.Beads.Claim = nil
+	if _, err := buildSource(context.Background(), ts, "", "", "", noToken, "", "", "", nil); err == nil {
+		t.Error("closeOnMerge without claim must be refused")
+	}
+
+	ts.Spec.When.Beads.CloseOnMerge = nil
+	src, err = buildSource(context.Background(), ts, "", "", "", noToken, "", "", "", nil)
+	if err != nil || src.(*source.BeadsSource).CloseOnMerge != nil || src.(*source.BeadsSource).PullRequests != nil {
+		t.Errorf("close must stay off by default: err=%v", err)
+	}
+}

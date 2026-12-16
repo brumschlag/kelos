@@ -854,6 +854,10 @@ to receive refreshed credentials during long-running work.
 | `spec.when.beads.excludeLabels` | Skip beads carrying ANY of these labels | No |
 | `spec.when.beads.limit` | Cap on how many ready beads one discovery cycle returns. When omitted, the beads CLI default applies (100) | No |
 | `spec.when.beads.claim.actor` | Enables claiming. Just before creating a bead's Task, the spawner claims the bead for this actor name (recorded as its assignee) and pushes the claim to the hub. The Secret in `secretRef` must then allow writes. When `claim` is omitted, discovery is read-only | Yes when `spec.when.beads.claim` is set |
+| `spec.when.beads.closeOnMerge.repo` | Enables close-on-merge. `owner/name` of the only repository whose pull requests may close beads. Requires `claim` | Yes when `spec.when.beads.closeOnMerge` is set |
+| `spec.when.beads.closeOnMerge.secretRef.name` | Secret with a `GITHUB_TOKEN` key that can read pull requests in `repo`; projected into the spawner pod only when `closeOnMerge` is set | Yes when `spec.when.beads.closeOnMerge` is set |
+| `spec.when.beads.closeOnMerge.apiBaseURL` | GitHub API base URL for GitHub Enterprise Server. Defaults to github.com | No |
+| `spec.when.beads.closeOnMerge.maxPerCycle` | Cap on how many finished Tasks are examined per cycle. Defaults to `20` | No |
 | `spec.when.beads.pollInterval` | Per-source poll interval (e.g., `"30s"`, `"5m"`). Defaults to `5m` when omitted | No |
 | `spec.when.cron.schedule` | Cron schedule expression (e.g., `"0 * * * *"`) | Yes (when using cron) |
 | `spec.credentials[].name` | Unique name for a credential distributed by this TaskSpawner. The name is recorded in the `kelos.dev/spawner-credential` label on generated Tasks | Yes when `spec.credentials` is set |
@@ -949,8 +953,40 @@ bead, or the push fails, no Task is created and the error is recorded on the
 TaskSpawner. Claiming is the only thing the spawner ever writes to the hub.
 The claim is not undone automatically: a bead whose Task fails or is deleted
 stays `in_progress` until something releases it (for example a periodic job that
-lists beads by `--assignee <actor>`). Nothing closes a bead when its PR merges;
-have the agent record the outcome on the bead or add a separate close step.
+lists beads by `--assignee <actor>`). By default nothing closes a bead when
+its PR merges; see `closeOnMerge` below.
+
+Set `spec.when.beads.closeOnMerge` (which requires `claim`) to have the spawner
+close a bead when its Task's pull request merges. On every cycle it looks at
+finished Tasks (Succeeded or Failed) and reads the `pr:` lines the Task recorded
+in `status.outputs`. For each pull request in `closeOnMerge.repo` (URLs in any
+other repository are ignored) it closes the bead only if all of these hold:
+
+- the pull request is merged (an open or closed-unmerged one never closes);
+- its description has exactly one `Closes-bead: <id>` line (`Refs-bead` never
+  closes, and two `Closes-bead` lines are refused);
+- `<id>` is well formed, inside `prefix`, and is the bead this Task was spawned
+  for (the Task name minus `<spawner>-`);
+- the bead is currently assigned to `claim.actor` (a bead held by another actor,
+  or unassigned, is left alone; an already closed bead is a no-op).
+
+The close reason is fixed text plus the pull request number and merge commit
+(`Closed by Kelos: pull request #N merged at <sha>.`); nothing from the pull
+request is copied into it. The close is pushed to the hub right away. If the
+push fails, that bead is reported as an error and the push is retried at the
+start of the next cycle; a failure on one bead never blocks the others, and at
+most `maxPerCycle` Tasks are examined per cycle.
+
+Every decision is logged. Final decisions (closed, already closed, wrong actor,
+malformed or mismatched id, no `Closes-bead` line, pull request closed unmerged)
+are recorded on the Task in the `kelos.dev/bead-close` annotation as
+`<action>: <reason>` and the Task is not examined again. Undecided cases (pull
+request still open) and errors are retried each cycle. The pull request link
+comes from `status.outputs`, which the worker records with `gh pr list --head
+<branch>`. That lists open pull requests, so a pull request the agent never
+opened, or one already merged when the Task finished, is not recorded and its
+bead is not closed. Tell the agent to put `Closes-bead: {{.ID}}` in the pull
+request description.
 
 Two consequences worth planning for:
 

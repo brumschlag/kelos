@@ -60113,6 +60113,47 @@ spec:
                         required:
                         - actor
                         type: object
+                      closeOnMerge:
+                        description: |-
+                          CloseOnMerge makes the spawner close a bead once its Task's pull request
+                          has merged. It requires claim, and only closes beads claimed by
+                          claim.actor. When omitted, the spawner never closes a bead.
+                        properties:
+                          apiBaseURL:
+                            description: |-
+                              APIBaseURL is the GitHub API base URL for GitHub Enterprise Server
+                              (e.g., "https://github.example.com/api/v3"). Defaults to github.com.
+                            pattern: ^https?://.+
+                            type: string
+                          maxPerCycle:
+                            description: |-
+                              MaxPerCycle caps how many Tasks are examined per discovery cycle.
+                              Defaults to 20.
+                            format: int32
+                            minimum: 1
+                            type: integer
+                          repo:
+                            description: |-
+                              Repo is the "owner/name" repository whose pull requests may close beads.
+                              Pull requests recorded in any other repository are ignored.
+                            pattern: ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$
+                            type: string
+                          secretRef:
+                            description: |-
+                              SecretRef references a Secret with a "GITHUB_TOKEN" key that can read pull
+                              requests in Repo.
+                            properties:
+                              name:
+                                description: Name is the name of the secret.
+                                minLength: 1
+                                type: string
+                            required:
+                            - name
+                            type: object
+                        required:
+                        - repo
+                        - secretRef
+                        type: object
                       database:
                         description: Database is the Dolt database name served by
                           the remote (e.g., "beads").
@@ -60170,6 +60211,9 @@ spec:
                     - remote
                     - secretRef
                     type: object
+                    x-kubernetes-validations:
+                    - message: closeOnMerge requires claim
+                      rule: '!has(self.closeOnMerge) || has(self.claim)'
                   cron:
                     description: Cron triggers task spawning on a cron schedule.
                     properties:
