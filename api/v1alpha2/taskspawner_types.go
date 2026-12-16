@@ -395,6 +395,7 @@ type Jira struct {
 // Authentication is provided via a Secret referenced in the TaskSpawner's
 // namespace. The secret must contain a "BEADS_DOLT_PASSWORD" key, and may
 // contain a "BEADS_DOLT_USER" key (defaults to "sync").
+// Discovery is read-only unless claim is set.
 type Beads struct {
 	// Remote is the Dolt remote URL of the beads hub
 	// (e.g., "https://beads.example.com:50051/beads").
@@ -430,10 +431,29 @@ type Beads struct {
 	// +kubebuilder:validation:Minimum=1
 	Limit *int32 `json:"limit,omitempty"`
 
+	// Claim makes the spawner claim each bead on the hub just before it creates
+	// the bead's Task. When omitted, discovery is read-only and nothing is
+	// written to the hub.
+	// +optional
+	Claim *BeadsClaim `json:"claim,omitempty"`
+
 	// PollInterval is how often this source is polled (e.g., "30s", "5m").
 	// When empty, a default of 5m is used.
 	// +optional
 	PollInterval string `json:"pollInterval,omitempty"`
+}
+
+// BeadsClaim configures claiming a bead as its Task is created. A claimed bead
+// is assigned to the actor and set in_progress, which removes it from the
+// tracker's ready list so it is not rediscovered, and the claim is pushed to the
+// hub. The hub credentials in the source's secretRef must allow writes.
+type BeadsClaim struct {
+	// Actor is the name recorded as the bead's assignee and in the audit trail
+	// (e.g., "kelos:my-spawner"). Use it to find, and release, the beads this
+	// spawner holds.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	Actor string `json:"actor"`
 }
 
 // GitHubWebhook configures matching for GitHub webhook events.

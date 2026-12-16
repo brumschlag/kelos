@@ -12,9 +12,18 @@ spec:
       # look like "pain-16c090ee", so the prefix here is "pain".
       prefix: pain
 
-      # Must carry BEADS_DOLT_PASSWORD; BEADS_DOLT_USER is optional.
+      # Must carry BEADS_DOLT_PASSWORD; BEADS_DOLT_USER is optional. With
+      # `claim` set below, these credentials must be allowed to write.
       secretRef:
         name: beads-dolt-creds
+
+      # Claim each bead (assignee + in_progress, pushed to the hub) right before
+      # its Task is created. That removes it from the ready list, so it is not
+      # rediscovered after its Task is deleted. Omit this block for read-only
+      # discovery; then also drop ttlSecondsAfterFinished below, because
+      # deduplication would rest on the Task object alone.
+      claim:
+        actor: "kelos:beads-ready-work"
 
       # Only beads triage has already looked at, and not ones an agent has
       # already been dispatched for. Scope this narrowly: a shared hub can hold
@@ -57,9 +66,11 @@ spec:
 
       Investigate, make the change, run the tests, and open a PR.
 
-      Nothing updates the tracker for you: when you are done, record the
-      outcome on the bead itself and push it, so the next discovery cycle
-      does not treat this as outstanding work.
+      The bead is already claimed for you. When you are done, record the
+      outcome on the bead itself and push it, so a human can see what
+      happened and close it.
+    # Safe only because `claim` above keeps finished beads out of the ready
+    # list. With a read-only source, leave this unset.
     ttlSecondsAfterFinished: 3600
 
   # Bound how many agents run at once — readiness says nothing about capacity.

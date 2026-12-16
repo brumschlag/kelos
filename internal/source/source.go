@@ -40,6 +40,14 @@ type Source interface {
 	Discover(ctx context.Context) ([]WorkItem, error)
 }
 
+// Claimer is implemented by sources that can reserve a work item in the
+// upstream system before a Task is created for it. The spawner calls ClaimItem
+// only for an item it is about to create a Task for, never for one that already
+// has a Task, and creates no Task when it returns an error.
+type Claimer interface {
+	ClaimItem(ctx context.Context, item WorkItem) error
+}
+
 // SortByLabelPriority sorts items in place by the first matching label in
 // priorityLabels. Items whose labels match an earlier index are sorted first.
 // Items with no matching label are placed last. The sort is stable so items

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -21,6 +22,18 @@ const (
 	// Secret named by when.beads.secretRef.
 	beadsPasswordEnv = "BEADS_DOLT_PASSWORD"
 )
+
+// beadIDPattern is the shape of a bead ID: dash-separated lowercase
+// alphanumeric segments, optionally followed by numeric child suffixes
+// (".1.2"). It is checked before an ID reaches the CLI because `bd update` with
+// no usable ID acts on "the last touched issue".
+var beadIDPattern = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)+(\.[0-9]+)*$`)
+
+// BeadsClaim configures claiming a bead as the spawner creates its Task.
+type BeadsClaim struct {
+	// Actor is recorded as the bead's assignee and in the audit trail.
+	Actor string
+}
 
 // BeadsSource discovers ready work from a beads tracker by driving the beads
 // CLI against a local clone of the Dolt remote.
@@ -51,6 +64,10 @@ type BeadsSource struct {
 	// Limit caps how many ready issues one cycle returns. Zero leaves the
 	// CLI's own default in place.
 	Limit int32
+
+	// Claim, when set, makes the source claim each bead (and push the claim to
+	// the hub) before the spawner creates its Task. Nil disables claiming.
+	Claim *BeadsClaim
 
 	// WorkDir holds the clone. It must be writable: the CLI keeps the Dolt
 	// database under WorkDir/.beads and auto-starts a local server there.
@@ -171,6 +188,37 @@ func (s *BeadsSource) Discover(ctx context.Context) ([]WorkItem, error) {
 	}
 
 	return items, nil
+}
+
+// ClaimItem atomically claims the bead for the configured actor and pushes the
+// claim to the hub, so it leaves `bd ready` and is not rediscovered once its
+// Task is garbage-collected. It does nothing when claiming is not configured.
+//
+// `--claim` is idempotent when this actor already holds the bead and fails when
+// another actor does, in which case no Task should be created. The push is part
+// of the claim: a claim that never reaches the hub would not stop other readers
+// of the hub from picking the bead up.
+func (s *BeadsSource) ClaimItem(ctx context.Context, item WorkItem) error {
+	if s.Claim == nil {
+		return nil
+	}
+	if s.Claim.Actor == "" {
+		return fmt.Errorf("beads claim requires an actor")
+	}
+	if os.Getenv(beadsPasswordEnv) == "" {
+		return fmt.Errorf("%s is not set: the Secret named by when.beads.secretRef must provide it", beadsPasswordEnv)
+	}
+	if !beadIDPattern.MatchString(item.ID) || !strings.HasPrefix(item.ID, s.Prefix+"-") {
+		return fmt.Errorf("refusing to claim %q: not a well-formed bead ID under prefix %q", item.ID, s.Prefix)
+	}
+
+	if _, err := s.run(ctx, "update", item.ID, "--claim", "--actor", s.Claim.Actor); err != nil {
+		return fmt.Errorf("claiming bead %s: %w", item.ID, err)
+	}
+	if _, err := s.run(ctx, "dolt", "push"); err != nil {
+		return fmt.Errorf("pushing claim of bead %s: %w", item.ID, err)
+	}
+	return nil
 }
 
 // sync clones the remote on first use and pulls on every later cycle.

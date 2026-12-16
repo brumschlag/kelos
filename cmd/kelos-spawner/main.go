@@ -470,6 +470,17 @@ func runCycleWithSourceCore(ctx context.Context, cl client.Client, key types.Nam
 			}
 		}
 
+		// Reserve the item upstream only now, with the Task fully built, so a
+		// failure above cannot strand a claimed item that never got a Task. An
+		// item that already has a Task never reaches this point.
+		if claimer, ok := src.(source.Claimer); ok {
+			if err := claimer.ClaimItem(ctx, item); err != nil {
+				log.Error(err, "Claiming item", "item", item.ID)
+				createErrs = append(createErrs, fmt.Errorf("item %s: claiming: %w", item.ID, err))
+				continue
+			}
+		}
+
 		if err := cl.Create(ctx, task); err != nil {
 			if apierrors.IsAlreadyExists(err) {
 				// The dedup map only holds this spawner's Tasks, so a collision
@@ -851,6 +862,11 @@ func buildSourceWithProxy(ctx context.Context, ts *kelos.TaskSpawner, owner, rep
 			limit = *beads.Limit
 		}
 
+		var claim *source.BeadsClaim
+		if beads.Claim != nil {
+			claim = &source.BeadsClaim{Actor: beads.Claim.Actor}
+		}
+
 		return &source.BeadsSource{
 			Remote:        beads.Remote,
 			Database:      beads.Database,
@@ -858,6 +874,7 @@ func buildSourceWithProxy(ctx context.Context, ts *kelos.TaskSpawner, owner, rep
 			Labels:        beads.Labels,
 			ExcludeLabels: beads.ExcludeLabels,
 			Limit:         limit,
+			Claim:         claim,
 			WorkDir:       workDir,
 		}, nil
 	}
