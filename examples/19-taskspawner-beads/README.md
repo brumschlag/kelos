@@ -48,11 +48,19 @@ ready beads, and every one becomes a real agent session with real cost. Start
 with `labels` / `excludeLabels` narrow, `limit` low, and `maxConcurrency` small,
 then widen.
 
-**Nothing writes back to the tracker.** Discovery is read-only: it never claims,
-labels, or closes a bead, and never pushes to the hub. A bead stays ready after
-its Task finishes, and it is only Task-name deduplication that stops it being
-picked up again. If you want the tracker to track reality, instruct the agent to
-update the bead itself — as the `promptTemplate` here does.
+**Claiming writes to the hub.** With `claim.actor` set (as in this example), the
+spawner claims each bead just before creating its Task: assignee becomes the
+actor, status becomes `in_progress`, and the claim is pushed. That keeps a bead
+from being rediscovered after its Task is garbage-collected, so the Dolt
+credentials must allow writes. Without `claim`, discovery is read-only: a bead
+stays ready after its Task finishes, only Task-name deduplication stops a
+respawn, and you should drop `ttlSecondsAfterFinished`.
+
+**Nothing releases or closes a bead for you.** If a claimed bead's Task fails or
+is deleted, the bead stays `in_progress` under the actor name. List such beads
+with `bd list --status in_progress --assignee <actor>` and release them by hand
+or with your own periodic job. Nothing closes a bead when its PR merges either;
+the `promptTemplate` here asks the agent to record the outcome on the bead.
 
 **A completed Task is not retriggered.** Editing a bead after its Task finished
 does not spawn a new one. Delete the Task to rerun it.

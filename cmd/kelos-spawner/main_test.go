@@ -44,6 +44,18 @@ func (f *fakeSource) Discover(_ context.Context) ([]source.WorkItem, error) {
 	return f.items, nil
 }
 
+// claimingSource is a fakeSource that also implements source.Claimer.
+type claimingSource struct {
+	fakeSource
+	claimed  []string
+	claimErr map[string]error
+}
+
+func (c *claimingSource) ClaimItem(_ context.Context, item source.WorkItem) error {
+	c.claimed = append(c.claimed, item.ID)
+	return c.claimErr[item.ID]
+}
+
 func newTestScheme() *runtime.Scheme {
 	s := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(s))
@@ -3371,5 +3383,93 @@ func TestBuildSource_BeadsDefaultsWorkDirAndLimit(t *testing.T) {
 	// An unset limit must leave the CLI's own default in place.
 	if beadsSrc.Limit != 0 {
 		t.Errorf("Limit = %d, want 0 when unset", beadsSrc.Limit)
+	}
+}
+
+func TestRunCycleWithSource_ClaimsBeforeCreatingTask(t *testing.T) {
+	ts := newTaskSpawner("spawner", "default", nil)
+	cl, key := setupTest(t, ts)
+	src := &claimingSource{fakeSource: fakeSource{items: []source.WorkItem{{ID: "pain-aaa"}}}}
+
+	if err := runCycleWithSource(context.Background(), cl, key, src); err != nil {
+		t.Fatalf("runCycleWithSource() error = %v", err)
+	}
+
+	var taskList kelos.TaskList
+	if err := cl.List(context.Background(), &taskList, client.InNamespace("default")); err != nil {
+		t.Fatalf("Listing tasks: %v", err)
+	}
+	if len(taskList.Items) != 1 {
+		t.Fatalf("Task count = %d, want 1", len(taskList.Items))
+	}
+	if len(src.claimed) != 1 || src.claimed[0] != "pain-aaa" {
+		t.Errorf("claimed = %v, want [pain-aaa]", src.claimed)
+	}
+}
+
+func TestRunCycleWithSource_ClaimFailureCreatesNoTask(t *testing.T) {
+	ts := newTaskSpawner("spawner", "default", nil)
+	cl, key := setupTest(t, ts)
+	src := &claimingSource{
+		fakeSource: fakeSource{items: []source.WorkItem{{ID: "pain-aaa"}, {ID: "pain-bbb"}}},
+		claimErr:   map[string]error{"pain-aaa": errors.New("held by another actor")},
+	}
+
+	err := runCycleWithSource(context.Background(), cl, key, src)
+	if err == nil || !strings.Contains(err.Error(), "held by another actor") {
+		t.Fatalf("expected the claim failure to surface, got %v", err)
+	}
+
+	var taskList kelos.TaskList
+	if err := cl.List(context.Background(), &taskList, client.InNamespace("default")); err != nil {
+		t.Fatalf("Listing tasks: %v", err)
+	}
+	if len(taskList.Items) != 1 || taskList.Items[0].Name != "spawner-pain-bbb" {
+		t.Fatalf("expected only the unclaimed-failure item to get a Task, got %d tasks", len(taskList.Items))
+	}
+}
+
+func TestRunCycleWithSource_DoesNotReclaimExistingTask(t *testing.T) {
+	ts := newTaskSpawner("spawner", "default", nil)
+	existing := kelos.Task{ObjectMeta: metav1.ObjectMeta{
+		Name: "spawner-pain-aaa", Namespace: "default",
+		Labels: map[string]string{"kelos.dev/taskspawner": "spawner"},
+	}}
+	cl, key := setupTest(t, ts, existing)
+	src := &claimingSource{fakeSource: fakeSource{items: []source.WorkItem{{ID: "pain-aaa"}}}}
+
+	if err := runCycleWithSource(context.Background(), cl, key, src); err != nil {
+		t.Fatalf("runCycleWithSource() error = %v", err)
+	}
+	if len(src.claimed) != 0 {
+		t.Errorf("an item that already has a Task must not be claimed again, got %v", src.claimed)
+	}
+}
+
+func TestBuildSource_BeadsClaim(t *testing.T) {
+	ts := &kelos.TaskSpawner{
+		ObjectMeta: metav1.ObjectMeta{Name: "spawner", Namespace: "default"},
+		Spec: kelos.TaskSpawnerSpec{
+			When: kelos.When{Beads: &kelos.Beads{
+				Remote: "https://beads.example.com:50051/beads", Database: "beads", Prefix: "pain",
+				SecretRef: kelos.SecretReference{Name: "dolt-creds"},
+				Claim:     &kelos.BeadsClaim{Actor: "kelos:example"},
+			}},
+			TaskTemplate: kelos.TaskTemplate{Type: "claude-code"},
+		},
+	}
+	src, err := buildSource(context.Background(), ts, "", "", "", noToken, "", "", "", nil)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	beadsSrc := src.(*source.BeadsSource)
+	if beadsSrc.Claim == nil || beadsSrc.Claim.Actor != "kelos:example" {
+		t.Errorf("Claim = %+v, want actor kelos:example", beadsSrc.Claim)
+	}
+
+	ts.Spec.When.Beads.Claim = nil
+	src, _ = buildSource(context.Background(), ts, "", "", "", noToken, "", "", "", nil)
+	if src.(*source.BeadsSource).Claim != nil {
+		t.Error("Claim must stay nil when not configured")
 	}
 }

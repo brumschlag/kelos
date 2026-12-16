@@ -67645,6 +67645,22 @@ spec:
                   beads:
                     description: Beads discovers ready work from a beads issue tracker.
                     properties:
+                      claim:
+                        description: |-
+                          Claim makes the spawner claim each bead on the hub just before it creates
+                          the bead's Task. When omitted, discovery is read-only and nothing is
+                          written to the hub.
+                        properties:
+                          actor:
+                            description: |-
+                              Actor is the name recorded as the bead's assignee and in the audit trail
+                              (e.g., "kelos:my-spawner"). Use it to find, and release, the beads this
+                              spawner holds.
+                            minLength: 1
+                            type: string
+                        required:
+                        - actor
+                        type: object
                       database:
                         description: Database is the Dolt database name served by
                           the remote (e.g., "beads").

@@ -44,7 +44,7 @@ const readyMixedJSON = `[
     "labels": ["triaged"]
   },
   {
-    "id": "beadseed-ugu",
+    "id": "other-ugu",
     "title": "Another project's ready bead",
     "issue_type": "task",
     "labels": ["triaged"]
@@ -245,8 +245,8 @@ func TestBeadsDiscoverRequiresPassword(t *testing.T) {
 
 // TestBeadsDiscoverScopesToPrefix covers what the prefix field is documented to
 // do. `bd ready` accepts no prefix filter, so a clone initialized with one still
-// reports every project sharing the database — the live hub serves 363 "pain-",
-// 65 "beadseed-" and 13 "brian-" beads out of one. Without this filter the only
+// reports every project sharing the database (one shared hub can serve several
+// prefixes out of one database). Without this filter the only
 // thing scoping a spawner is its optional label list.
 func TestBeadsDiscoverScopesToPrefix(t *testing.T) {
 	cli := &fakeCLI{output: map[string]string{"ready": readyMixedJSON}}
@@ -425,5 +425,118 @@ func TestBeadsDiscoverRetriesAfterFailedClone(t *testing.T) {
 	}
 	if sawPull {
 		t.Errorf("expected no pull against a never-completed clone, got calls %v", calls)
+	}
+}
+
+func TestBeadsClaimRunsClaimThenPush(t *testing.T) {
+	cli := &fakeCLI{}
+	src := newBeadsSource(t, cli, true)
+	src.Claim = &BeadsClaim{Actor: "kelos:example"}
+
+	if err := src.ClaimItem(context.Background(), WorkItem{ID: "pain-16c090ee"}); err != nil {
+		t.Fatalf("ClaimItem() error = %v", err)
+	}
+
+	if len(cli.calls) != 2 {
+		t.Fatalf("expected 2 CLI calls, got %v", cli.calls)
+	}
+	wantUpdate := []string{"update", "pain-16c090ee", "--claim", "--actor", "kelos:example"}
+	if strings.Join(cli.calls[0], " ") != strings.Join(wantUpdate, " ") {
+		t.Errorf("first call = %v, want %v", cli.calls[0], wantUpdate)
+	}
+	if strings.Join(cli.calls[1], " ") != "dolt push" {
+		t.Errorf("second call = %v, want dolt push", cli.calls[1])
+	}
+}
+
+func TestBeadsClaimIsNoOpWhenNotConfigured(t *testing.T) {
+	cli := &fakeCLI{}
+	src := newBeadsSource(t, cli, true)
+
+	if err := src.ClaimItem(context.Background(), WorkItem{ID: "pain-16c090ee"}); err != nil {
+		t.Fatalf("ClaimItem() error = %v", err)
+	}
+	if len(cli.calls) != 0 {
+		t.Errorf("expected no CLI calls without claim config, got %v", cli.calls)
+	}
+}
+
+func TestBeadsClaimRejectsUnsafeIDs(t *testing.T) {
+	// `bd update` with no usable id would act on "the last touched issue", so
+	// anything that is not a well-formed id inside the configured prefix must
+	// never reach the CLI.
+	for _, id := range []string{"", "-rf", "pain-", "pain-ABC", "pain-a b", "pain-a;b", "other-abc", "painful-abc", "pain"} {
+		cli := &fakeCLI{}
+		src := newBeadsSource(t, cli, true)
+		src.Claim = &BeadsClaim{Actor: "kelos:example"}
+
+		if err := src.ClaimItem(context.Background(), WorkItem{ID: id}); err == nil {
+			t.Errorf("ClaimItem(%q) expected an error", id)
+		}
+		if len(cli.calls) != 0 {
+			t.Errorf("ClaimItem(%q) reached the CLI: %v", id, cli.calls)
+		}
+	}
+}
+
+func TestBeadsClaimRequiresActor(t *testing.T) {
+	cli := &fakeCLI{}
+	src := newBeadsSource(t, cli, true)
+	src.Claim = &BeadsClaim{}
+
+	if err := src.ClaimItem(context.Background(), WorkItem{ID: "pain-16c090ee"}); err == nil {
+		t.Fatal("expected an error for an empty actor")
+	}
+	if len(cli.calls) != 0 {
+		t.Errorf("expected no CLI calls, got %v", cli.calls)
+	}
+}
+
+func TestBeadsClaimDoesNotPushWhenClaimFails(t *testing.T) {
+	cli := &fakeCLI{err: map[string]error{"update": errors.New("already claimed by someone else")}}
+	src := newBeadsSource(t, cli, true)
+	src.Claim = &BeadsClaim{Actor: "kelos:example"}
+
+	err := src.ClaimItem(context.Background(), WorkItem{ID: "pain-16c090ee"})
+	if err == nil || !strings.Contains(err.Error(), "already claimed") {
+		t.Fatalf("expected the claim failure to surface, got %v", err)
+	}
+	if cli.call("dolt") != nil {
+		t.Error("must not push after a failed claim")
+	}
+}
+
+func TestBeadsClaimSurfacesPushFailure(t *testing.T) {
+	cli := &fakeCLI{err: map[string]error{"dolt": errors.New("non-fast-forward")}}
+	src := newBeadsSource(t, cli, true)
+	src.Claim = &BeadsClaim{Actor: "kelos:example"}
+
+	err := src.ClaimItem(context.Background(), WorkItem{ID: "pain-16c090ee"})
+	if err == nil || !strings.Contains(err.Error(), "non-fast-forward") {
+		t.Fatalf("expected the push failure to surface, got %v", err)
+	}
+}
+
+func TestBeadsClaimRequiresPassword(t *testing.T) {
+	cli := &fakeCLI{}
+	src := newBeadsSource(t, cli, true)
+	src.Claim = &BeadsClaim{Actor: "kelos:example"}
+	t.Setenv(beadsPasswordEnv, "")
+
+	if err := src.ClaimItem(context.Background(), WorkItem{ID: "pain-16c090ee"}); err == nil {
+		t.Fatal("expected an error without a password")
+	}
+	if len(cli.calls) != 0 {
+		t.Errorf("expected no CLI calls, got %v", cli.calls)
+	}
+}
+
+func TestBeadsClaimAcceptsChildIDs(t *testing.T) {
+	cli := &fakeCLI{}
+	src := newBeadsSource(t, cli, true)
+	src.Claim = &BeadsClaim{Actor: "kelos:example"}
+
+	if err := src.ClaimItem(context.Background(), WorkItem{ID: "pain-16c090ee.1.2"}); err != nil {
+		t.Fatalf("ClaimItem() error = %v", err)
 	}
 }
