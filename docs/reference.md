@@ -1709,6 +1709,19 @@ bundled skills. Reading an AgentConfig through `kelos.dev/v1alpha1` omits
 | `spec.when.webhook.excludeFilters[].pattern` | Exclude the delivery on a regex match against the extracted field value (mutually exclusive with `value`) | Conditional |
 | `spec.when.webhook.gatewayRef.name` | Bind this source to a [WebhookGateway](#webhookgateway) in the same namespace whose `spec.generic` field is set. Generic gateway deliveries remain unauthenticated, and the per-source server ignores this spawner when the reference is present | No |
 | `spec.when.jira.pollInterval` | Per-source poll interval (e.g., `"30s"`, `"5m"`). Defaults to `5m` when omitted | No |
+| `spec.when.beads.remote` | Dolt remote URL of the beads hub (e.g., `"https://beads.example.com:50051/beads"`) | Yes (when using beads) |
+| `spec.when.beads.database` | Dolt database name served by the remote (e.g., `"beads"`) | Yes (when using beads) |
+| `spec.when.beads.prefix` | Bead ID prefix scoping discovery to one project within a shared hub (e.g., `"pain"` for IDs like `pain-16c090ee`) | Yes (when using beads) |
+| `spec.when.beads.secretRef.name` | Secret containing a `BEADS_DOLT_PASSWORD` key (required) and an optional `BEADS_DOLT_USER` key | Yes (when using beads) |
+| `spec.when.beads.labels` | Restrict discovery to beads carrying ALL of these labels | No |
+| `spec.when.beads.excludeLabels` | Skip beads carrying ANY of these labels | No |
+| `spec.when.beads.limit` | Cap on how many ready beads one discovery cycle returns. When omitted, the beads CLI default applies (100) | No |
+| `spec.when.beads.claim.actor` | Enables claiming. Just before creating a bead's Task, the spawner claims the bead for this actor name (recorded as its assignee) and pushes the claim to the hub. The Secret in `secretRef` must then allow writes. When `claim` is omitted, discovery is read-only | Yes when `spec.when.beads.claim` is set |
+| `spec.when.beads.closeOnMerge.repo` | Enables close-on-merge. `owner/name` of the only repository whose pull requests may close beads. Requires `claim` | Yes when `spec.when.beads.closeOnMerge` is set |
+| `spec.when.beads.closeOnMerge.secretRef.name` | Secret with a `GITHUB_TOKEN` key that can read pull requests in `repo`; projected into the spawner pod only when `closeOnMerge` is set | Yes when `spec.when.beads.closeOnMerge` is set |
+| `spec.when.beads.closeOnMerge.apiBaseURL` | GitHub API base URL for GitHub Enterprise Server. Defaults to github.com | No |
+| `spec.when.beads.closeOnMerge.maxPerCycle` | Cap on how many finished Tasks are examined per cycle. Defaults to `20` | No |
+| `spec.when.beads.pollInterval` | Per-source poll interval (e.g., `"30s"`, `"5m"`). Defaults to `5m` when omitted | No |
 | `spec.when.cron.schedule` | Cron schedule expression (e.g., `"0 * * * *"`) | Yes (when using cron) |
 | `spec.credentials[].name` | Unique name for a credential distributed by this TaskSpawner. The name is recorded in the `kelos.dev/spawner-credential` label on generated Tasks | Yes when `spec.credentials` is set |
 | `spec.credentials[].type` | Credential type (`api-key` or `oauth`) | Yes when `spec.credentials` is set |
@@ -1774,10 +1787,102 @@ spec:
 `spec.taskTemplate.worker.credentials`, deprecated
 `spec.taskTemplate.credentials`, and `spec.taskTemplate.workerPoolRef`.
 
+### Beads Source
+
+The `beads` source spawns a Task per ready bead. Readiness is decided by the
+beads CLI, not by Kelos: it covers open beads with no active blockers, and
+excludes beads that are in progress, blocked, deferred, hooked, or ephemeral.
+Beads are returned in the CLI's priority order and spawned in that order, so
+`spec.taskTemplate.priorityLabels` is unnecessary here.
+
+Discovery is scoped to `spec.when.beads.prefix`. One Dolt database commonly
+serves several projects, so only beads whose ID carries that prefix are
+considered — a spawner cannot pick up a neighbouring project's work even if no
+label filters are set.
+
+By default discovery is read-only — it never claims, labels, or closes a bead,
+and never pushes to the shared hub. Nothing writes back to a bead when its Task
+finishes, so a bead stays ready and would be rediscovered were it not for
+Task-name deduplication. Without `claim`, do not set
+`spec.taskTemplate.ttlSecondsAfterFinished` or a `nameTemplate`: a
+garbage-collected Task would let a still-ready bead respawn, and a template
+without `{{.ID}}` collapses every bead onto one Task name.
+
+Set `spec.when.beads.claim.actor` to have the spawner claim each bead
+immediately before it creates the bead's Task. A claim sets the bead's assignee
+to the actor and its status to `in_progress`, which removes it from the ready
+list, so the bead is not rediscovered even after its Task is deleted. The claim
+is pushed to the hub as part of the same step. If another actor already holds the
+bead, or the push fails, no Task is created and the error is recorded on the
+TaskSpawner. Claiming is the only thing the spawner ever writes to the hub.
+The claim is not undone automatically: a bead whose Task fails or is deleted
+stays `in_progress` until something releases it (for example a periodic job that
+lists beads by `--assignee <actor>`). By default nothing closes a bead when
+its PR merges; see `closeOnMerge` below.
+
+Set `spec.when.beads.closeOnMerge` (which requires `claim`) to have the spawner
+close a bead when its Task's pull request merges. On every cycle it looks at
+finished Tasks (Succeeded or Failed) and reads the `pr:` lines the Task recorded
+in `status.outputs`. For each pull request in `closeOnMerge.repo` (URLs in any
+other repository are ignored) it closes the bead only if all of these hold:
+
+- the pull request is merged (an open or closed-unmerged one never closes);
+- its description has exactly one `Closes-bead: <id>` line (`Refs-bead` never
+  closes, and two `Closes-bead` lines are refused);
+- `<id>` is well formed, inside `prefix`, and is the bead this Task was spawned
+  for (the Task name minus `<spawner>-`);
+- the bead is currently assigned to `claim.actor` (a bead held by another actor,
+  or unassigned, is left alone; an already closed bead is a no-op).
+
+The close reason is fixed text plus the pull request number and merge commit
+(`Closed by Kelos: pull request #N merged at <sha>.`); nothing from the pull
+request is copied into it. The close is pushed to the hub right away. If the
+push fails, that bead is reported as an error and the push is retried at the
+start of the next cycle; a failure on one bead never blocks the others, and at
+most `maxPerCycle` Tasks are examined per cycle.
+
+Every decision is logged. Final decisions (closed, already closed, wrong actor,
+malformed or mismatched id, no `Closes-bead` line, pull request closed unmerged)
+are recorded on the Task in the `kelos.dev/bead-close` annotation as
+`<action>: <reason>` and the Task is not examined again. Undecided cases (pull
+request still open) and errors are retried each cycle. The pull request link
+comes from `status.outputs`, which the worker records with `gh pr list --head
+<branch>`. That lists open pull requests, so a pull request the agent never
+opened, or one already merged when the Task finished, is not recorded and its
+bead is not closed. Tell the agent to put `Closes-bead: {{.ID}}` in the pull
+request description.
+
+Two consequences worth planning for:
+
+- A finished Task is never retriggered by a bead changing. Editing a bead after
+  its Task completed does not spawn a new Task; delete the Task to rerun it.
+- The backlog can be much larger than the concurrency you want. Use
+  `spec.when.beads.labels` / `excludeLabels` to scope discovery,
+  `spec.when.beads.limit` to cap a cycle, and `spec.maxConcurrency` to bound how
+  many agents run at once.
+
+The spawner clones the remote once into an `emptyDir` and refreshes it each
+cycle, so a restarted spawner re-clones. If a cycle cannot reach the hub, the
+partial clone is discarded so the next cycle retries the clone rather than
+pulling from an incomplete one.
+
+`remote` is dialled from inside the cluster, so it must name a host that pods can
+reach and whose TLS certificate matches that name. A hub published through an
+external load balancer often fails both tests at once: the name resolves to an
+address pods cannot route to, while the certificate covers only that external
+name, so pointing `remote` at the in-cluster Service name fails verification
+instead. Resolve the external name to the in-cluster address in cluster DNS
+rather than working around it per workload.
+
+A beads source needs the beads CLI and `git`, which the default distroless
+spawner image does not carry. The controller therefore runs beads-sourced
+spawners on a separate image and leaves every other spawner on the default one.
+Override it with `--spawner-beads-image` (Helm: `spawner.beadsImage`).
+
 ### Generated Task Names
 
-For `githubIssues`, `githubPullRequests`, `jira`, and `cron` sources, Kelos first
-lowercases the work item ID when forming the Task name:
+For `githubIssues`, `githubPullRequests`, `jira`, `beads`, and `cron` sources,
+Kelos first lowercases the work item ID when forming the Task name:
 `<TaskSpawner name>-<lowercase work item ID>`.
 
 Lowercasing the Task name does not change the source data exposed to templates
@@ -1970,6 +2075,8 @@ The `promptTemplate` field uses Go `text/template` syntax. Available variables d
 > **Slack:** `{{.ID}}` is the message timestamp (the composite command ID for a slash command), `{{.Title}}` its first line, `{{.Body}}` the message text with attachments (or the thread context when the message is a thread reply), `{{.URL}}` its permalink, and `{{.Kind}}` is `"SlackMessage"`, or `"SlackReaction"` for a Task created by a reaction trigger. `{{.ChannelID}}` is the channel ID, `{{.MessageTS}}` the message timestamp, and `{{.ThreadTS}}` the parent message timestamp when the message is a thread reply (empty otherwise). `{{.MessageTS}}` equals `{{.ID}}` except for a slash command, where it is empty: `{{.ID}}` identifies the work item, while `{{.MessageTS}}` is always a Slack message timestamp to pass to Slack APIs alongside `{{.ChannelID}}` and `{{.ThreadTS}}`. For a reaction, these describe the reacted-to message, `{{.Body}}` is that message's own text (not the thread; for a bot message with blocks, the blocks' text, as described under `spec.when.slack.triggers[].reaction`), `{{.Reaction}}` is the emoji name without colons or skin tone, and `{{.ReactionUserID}}` is the Slack user ID of the person who added it. Both reaction variables are empty for messages and slash commands.
 
 > **Generic Webhook only:** any additional keys declared in `spec.when.webhook.fieldMapping` are also exposed as top-level template variables (e.g., `fieldMapping: {severity: "$.level"}` makes `{{.severity}}` available).
+
+> **Beads:** the `beads` source populates `{{.ID}}` with the bead ID (e.g. `pain-16c090ee`), `{{.Title}}` with the bead title, `{{.Body}}` with its description, `{{.Comments}}` with its notes, `{{.Labels}}` with its labels, and `{{.Kind}}` with the bead's issue type (e.g. `task`, `bug`). `{{.Number}}` is `0` and `{{.URL}}` is empty — beads have neither. All other variables are empty.
 
 > **`{{.ChangedFiles}}` and `filePatterns`:** For pull request webhook events, the changed-file list is fetched lazily and only when a filter's `filePatterns` needs it to decide a match. As a result, `{{.ChangedFiles}}` is populated for PR events **only when the matching filter declares `filePatterns`**; without it, `{{.ChangedFiles}}` renders as an empty list. Push events populate `{{.ChangedFiles}}` from the payload regardless.
 

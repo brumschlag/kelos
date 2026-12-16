@@ -38,6 +38,10 @@ type When struct {
 	// +optional
 	Jira *Jira `json:"jira,omitempty"`
 
+	// Beads discovers ready work from a beads issue tracker.
+	// +optional
+	Beads *Beads `json:"beads,omitempty"`
+
 	// GitHubWebhook triggers task spawning on GitHub webhook events.
 	// +optional
 	GitHubWebhook *GitHubWebhook `json:"githubWebhook,omitempty"`
@@ -381,6 +385,114 @@ type Jira struct {
 	// When empty, a default of 5m is used.
 	// +optional
 	PollInterval string `json:"pollInterval,omitempty"`
+}
+
+// Beads discovers ready work from a beads issue tracker.
+// Readiness is evaluated by the beads CLI itself — issues that are open with no
+// active blockers, excluding in-progress, blocked, deferred, hooked, and
+// ephemeral ones. Kelos does not re-derive that set, so it follows the
+// tracker's own semantics rather than a copy of them.
+// Authentication is provided via a Secret referenced in the TaskSpawner's
+// namespace. The secret must contain a "BEADS_DOLT_PASSWORD" key, and may
+// contain a "BEADS_DOLT_USER" key (defaults to "sync").
+// Discovery is read-only unless claim is set.
+// +kubebuilder:validation:XValidation:rule="!has(self.closeOnMerge) || has(self.claim)",message="closeOnMerge requires claim"
+type Beads struct {
+	// Remote is the Dolt remote URL of the beads hub
+	// (e.g., "https://beads.example.com:50051/beads").
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Pattern="^https?://.+"
+	Remote string `json:"remote"`
+
+	// Database is the Dolt database name served by the remote (e.g., "beads").
+	// +kubebuilder:validation:Required
+	Database string `json:"database"`
+
+	// Prefix is the bead ID prefix that scopes discovery to one project within
+	// a shared hub (e.g., "pain" for bead IDs like "pain-16c090ee").
+	// +kubebuilder:validation:Required
+	Prefix string `json:"prefix"`
+
+	// SecretRef references a Secret containing a "BEADS_DOLT_PASSWORD" key
+	// (required) and an optional "BEADS_DOLT_USER" key.
+	// +kubebuilder:validation:Required
+	SecretRef SecretReference `json:"secretRef"`
+
+	// Labels restricts discovery to issues carrying ALL of these labels.
+	// +optional
+	Labels []string `json:"labels,omitempty"`
+
+	// ExcludeLabels skips issues carrying ANY of these labels.
+	// +optional
+	ExcludeLabels []string `json:"excludeLabels,omitempty"`
+
+	// Limit caps how many ready issues one discovery cycle returns. When
+	// omitted, the beads CLI default applies.
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	Limit *int32 `json:"limit,omitempty"`
+
+	// Claim makes the spawner claim each bead on the hub just before it creates
+	// the bead's Task. When omitted, discovery is read-only and nothing is
+	// written to the hub.
+	// +optional
+	Claim *BeadsClaim `json:"claim,omitempty"`
+
+	// CloseOnMerge makes the spawner close a bead once its Task's pull request
+	// has merged. It requires claim, and only closes beads claimed by
+	// claim.actor. When omitted, the spawner never closes a bead.
+	// +optional
+	CloseOnMerge *BeadsCloseOnMerge `json:"closeOnMerge,omitempty"`
+
+	// PollInterval is how often this source is polled (e.g., "30s", "5m").
+	// When empty, a default of 5m is used.
+	// +optional
+	PollInterval string `json:"pollInterval,omitempty"`
+}
+
+// BeadsCloseOnMerge configures closing a bead when its pull request merges.
+// A bead is closed only when all of these hold: the Task recorded a pull
+// request in Repo, that pull request is merged, its description carries exactly
+// one "Closes-bead: <id>" line naming the Task's bead ("Refs-bead" never
+// closes), the id is well formed and inside the source's prefix, and the bead
+// is currently claimed by claim.actor. The close reason is fixed text plus the
+// pull request number and merge commit.
+type BeadsCloseOnMerge struct {
+	// Repo is the "owner/name" repository whose pull requests may close beads.
+	// Pull requests recorded in any other repository are ignored.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Pattern="^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+	Repo string `json:"repo"`
+
+	// SecretRef references a Secret with a "GITHUB_TOKEN" key that can read pull
+	// requests in Repo.
+	// +kubebuilder:validation:Required
+	SecretRef SecretReference `json:"secretRef"`
+
+	// APIBaseURL is the GitHub API base URL for GitHub Enterprise Server
+	// (e.g., "https://github.example.com/api/v3"). Defaults to github.com.
+	// +optional
+	// +kubebuilder:validation:Pattern="^https?://.+"
+	APIBaseURL string `json:"apiBaseURL,omitempty"`
+
+	// MaxPerCycle caps how many Tasks are examined per discovery cycle.
+	// Defaults to 20.
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	MaxPerCycle *int32 `json:"maxPerCycle,omitempty"`
+}
+
+// BeadsClaim configures claiming a bead as its Task is created. A claimed bead
+// is assigned to the actor and set in_progress, which removes it from the
+// tracker's ready list so it is not rediscovered, and the claim is pushed to the
+// hub. The hub credentials in the source's secretRef must allow writes.
+type BeadsClaim struct {
+	// Actor is the name recorded as the bead's assignee and in the audit trail
+	// (e.g., "kelos:my-spawner"). Use it to find, and release, the beads this
+	// spawner holds.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	Actor string `json:"actor"`
 }
 
 // GitHubWebhook configures matching for GitHub webhook events.

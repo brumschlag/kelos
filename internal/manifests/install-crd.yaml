@@ -67642,6 +67642,126 @@ spec:
               when:
                 description: When defines the conditions that trigger task spawning.
                 properties:
+                  beads:
+                    description: Beads discovers ready work from a beads issue tracker.
+                    properties:
+                      claim:
+                        description: |-
+                          Claim makes the spawner claim each bead on the hub just before it creates
+                          the bead's Task. When omitted, discovery is read-only and nothing is
+                          written to the hub.
+                        properties:
+                          actor:
+                            description: |-
+                              Actor is the name recorded as the bead's assignee and in the audit trail
+                              (e.g., "kelos:my-spawner"). Use it to find, and release, the beads this
+                              spawner holds.
+                            minLength: 1
+                            type: string
+                        required:
+                        - actor
+                        type: object
+                      closeOnMerge:
+                        description: |-
+                          CloseOnMerge makes the spawner close a bead once its Task's pull request
+                          has merged. It requires claim, and only closes beads claimed by
+                          claim.actor. When omitted, the spawner never closes a bead.
+                        properties:
+                          apiBaseURL:
+                            description: |-
+                              APIBaseURL is the GitHub API base URL for GitHub Enterprise Server
+                              (e.g., "https://github.example.com/api/v3"). Defaults to github.com.
+                            pattern: ^https?://.+
+                            type: string
+                          maxPerCycle:
+                            description: |-
+                              MaxPerCycle caps how many Tasks are examined per discovery cycle.
+                              Defaults to 20.
+                            format: int32
+                            minimum: 1
+                            type: integer
+                          repo:
+                            description: |-
+                              Repo is the "owner/name" repository whose pull requests may close beads.
+                              Pull requests recorded in any other repository are ignored.
+                            pattern: ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$
+                            type: string
+                          secretRef:
+                            description: |-
+                              SecretRef references a Secret with a "GITHUB_TOKEN" key that can read pull
+                              requests in Repo.
+                            properties:
+                              name:
+                                description: Name is the name of the secret.
+                                minLength: 1
+                                type: string
+                            required:
+                            - name
+                            type: object
+                        required:
+                        - repo
+                        - secretRef
+                        type: object
+                      database:
+                        description: Database is the Dolt database name served by
+                          the remote (e.g., "beads").
+                        type: string
+                      excludeLabels:
+                        description: ExcludeLabels skips issues carrying ANY of these
+                          labels.
+                        items:
+                          type: string
+                        type: array
+                      labels:
+                        description: Labels restricts discovery to issues carrying
+                          ALL of these labels.
+                        items:
+                          type: string
+                        type: array
+                      limit:
+                        description: |-
+                          Limit caps how many ready issues one discovery cycle returns. When
+                          omitted, the beads CLI default applies.
+                        format: int32
+                        minimum: 1
+                        type: integer
+                      pollInterval:
+                        description: |-
+                          PollInterval is how often this source is polled (e.g., "30s", "5m").
+                          When empty, a default of 5m is used.
+                        type: string
+                      prefix:
+                        description: |-
+                          Prefix is the bead ID prefix that scopes discovery to one project within
+                          a shared hub (e.g., "pain" for bead IDs like "pain-16c090ee").
+                        type: string
+                      remote:
+                        description: |-
+                          Remote is the Dolt remote URL of the beads hub
+                          (e.g., "https://beads.example.com:50051/beads").
+                        pattern: ^https?://.+
+                        type: string
+                      secretRef:
+                        description: |-
+                          SecretRef references a Secret containing a "BEADS_DOLT_PASSWORD" key
+                          (required) and an optional "BEADS_DOLT_USER" key.
+                        properties:
+                          name:
+                            description: Name is the name of the secret.
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        type: object
+                    required:
+                    - database
+                    - prefix
+                    - remote
+                    - secretRef
+                    type: object
+                    x-kubernetes-validations:
+                    - message: closeOnMerge requires claim
+                      rule: '!has(self.closeOnMerge) || has(self.claim)'
                   cron:
                     description: Cron triggers task spawning on a cron schedule.
                     properties:
