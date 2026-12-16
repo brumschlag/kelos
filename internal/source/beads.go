@@ -69,12 +69,21 @@ type BeadsSource struct {
 	// the hub) before the spawner creates its Task. Nil disables claiming.
 	Claim *BeadsClaim
 
+	// CloseOnMerge, when set, enables CloseMerged. Nil disables it.
+	CloseOnMerge *BeadsCloseOnMerge
+
+	// PullRequests looks up pull requests for CloseMerged.
+	PullRequests PullRequestGetter
+
 	// WorkDir holds the clone. It must be writable: the CLI keeps the Dolt
 	// database under WorkDir/.beads and auto-starts a local server there.
 	WorkDir string
 
 	// Run executes the beads CLI. Tests replace it; when nil the real CLI runs.
 	Run func(ctx context.Context, dir string, args ...string) ([]byte, error)
+
+	// pushPending records a close that was committed locally but not pushed.
+	pushPending bool
 }
 
 // beadsIssue is the subset of `bd ready --json` output the spawner consumes.
@@ -208,8 +217,8 @@ func (s *BeadsSource) ClaimItem(ctx context.Context, item WorkItem) error {
 	if os.Getenv(beadsPasswordEnv) == "" {
 		return fmt.Errorf("%s is not set: the Secret named by when.beads.secretRef must provide it", beadsPasswordEnv)
 	}
-	if !beadIDPattern.MatchString(item.ID) || !strings.HasPrefix(item.ID, s.Prefix+"-") {
-		return fmt.Errorf("refusing to claim %q: not a well-formed bead ID under prefix %q", item.ID, s.Prefix)
+	if err := s.validateBeadID(item.ID); err != nil {
+		return fmt.Errorf("refusing to claim: %w", err)
 	}
 
 	if _, err := s.run(ctx, "update", item.ID, "--claim", "--actor", s.Claim.Actor); err != nil {
