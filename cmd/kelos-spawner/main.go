@@ -951,6 +951,10 @@ func buildSourceWithProxy(ctx context.Context, ts *kelos.TaskSpawner, owner, rep
 			Claim:         claim,
 			WorkDir:       workDir,
 		}
+		if beads.Server != nil {
+			src.ServerHost = beads.Server.Host
+			src.ServerPort = beads.Server.Port
+		}
 
 		// Close-on-merge is opt-in and only ever acts on beads this spawner
 		// claimed, so it cannot be enabled without a claim actor.

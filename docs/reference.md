@@ -1750,7 +1750,9 @@ bundled skills. Reading an AgentConfig through `kelos.dev/v1alpha1` omits
 | `spec.when.webhook.excludeFilters[].pattern` | Exclude the delivery on a regex match against the extracted field value (mutually exclusive with `value`) | Conditional |
 | `spec.when.webhook.gatewayRef.name` | Bind this source to a [WebhookGateway](#webhookgateway) in the same namespace whose `spec.generic` field is set. Generic gateway deliveries remain unauthenticated, and the per-source server ignores this spawner when the reference is present | No |
 | `spec.when.jira.pollInterval` | Per-source poll interval (e.g., `"30s"`, `"5m"`). Defaults to `5m` when omitted | No |
-| `spec.when.beads.remote` | Dolt remote URL of the beads hub (e.g., `"https://beads.example.com:50051/beads"`) | Yes (when using beads) |
+| `spec.when.beads.remote` | Dolt remote URL of the beads hub (e.g., `"https://beads.example.com:50051/beads"`). Clones the hub and pulls each cycle. Exactly one of `remote` or `server` | Yes unless `server` is set |
+| `spec.when.beads.server.host` | Server mode: DNS name or IP of the hub's Dolt SQL server. The CLI queries it directly (read-only, no clone, no pull); the Secret's user needs only SELECT. `BEADS_DOLT_USER` is then required in the Secret. Not combinable with `claim` or `closeOnMerge` | Yes when `server` is set |
+| `spec.when.beads.server.port` | Server mode: SQL port. Defaults to `3306` | No |
 | `spec.when.beads.database` | Dolt database name served by the remote (e.g., `"beads"`) | Yes (when using beads) |
 | `spec.when.beads.prefix` | Bead ID prefix scoping discovery to one project within a shared hub (e.g., `"pain"` for IDs like `pain-16c090ee`) | Yes (when using beads) |
 | `spec.when.beads.secretRef.name` | Secret containing a `BEADS_DOLT_PASSWORD` key (required) and an optional `BEADS_DOLT_USER` key | Yes (when using beads) |
