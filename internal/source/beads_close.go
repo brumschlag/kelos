@@ -172,8 +172,6 @@ func (s *BeadsSource) CloseMerged(ctx context.Context, candidates []CloseCandida
 
 func (s *BeadsSource) closePreflight() error {
 	switch {
-	case s.serverMode():
-		return fmt.Errorf("closeOnMerge is not supported in server mode: it needs a write-capable credential and a push path that server mode does not have")
 	case s.Claim == nil || s.Claim.Actor == "":
 		return fmt.Errorf("closeOnMerge requires claim.actor: only beads claimed by that actor may be closed")
 	case s.PullRequests == nil:
@@ -278,6 +276,10 @@ func (s *BeadsSource) closeForMergedPR(ctx context.Context, c CloseCandidate, pr
 	reason := fmt.Sprintf("Closed by Kelos: pull request #%d merged at %s.", pr.Number, pr.MergeSHA)
 	if _, err := s.run(ctx, "close", c.BeadID, "--reason", reason, "--actor", s.Claim.Actor); err != nil {
 		return failed("closing the bead failed", fmt.Errorf("closing bead %s: %w", c.BeadID, err)), true
+	}
+	if s.serverMode() {
+		// Closed on the hub's SQL server directly; nothing local to push.
+		return CloseOutcome{Action: CloseActionClosed, Terminal: true, Reason: reason}, true
 	}
 	if _, err := s.run(ctx, "dolt", "push"); err != nil {
 		// The bead is closed locally only. Remember to push before the next
