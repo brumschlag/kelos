@@ -22709,6 +22709,30 @@ spec:
                         - repo
                         - secretRef
                         type: object
+                      createChildren:
+                        description: |-
+                          CreateChildren makes the spawner create child beads from a proposal in a
+                          finished Task's final message. It requires claim and server, and only acts
+                          on beads claimed by claim.actor. When omitted, the spawner never creates
+                          beads.
+                        properties:
+                          labels:
+                            description: |-
+                              Labels are put on every child bead (for example "kelos-ready" so the same
+                              spawner picks the children up).
+                            items:
+                              pattern: ^[A-Za-z0-9][A-Za-z0-9_.:-]*$
+                              type: string
+                            maxItems: 8
+                            type: array
+                          maxChildren:
+                            description: MaxChildren caps how many children one proposal
+                              may create. Defaults to 8.
+                            format: int32
+                            maximum: 20
+                            minimum: 1
+                            type: integer
+                        type: object
                       database:
                         description: Database is the Dolt database name served by
                           the remote (e.g., "beads").
@@ -22795,6 +22819,8 @@ spec:
                     x-kubernetes-validations:
                     - message: closeOnMerge requires claim
                       rule: '!has(self.closeOnMerge) || has(self.claim)'
+                    - message: createChildren requires claim and server
+                      rule: '!has(self.createChildren) || (has(self.claim) && has(self.server))'
                     - message: exactly one of remote or server must be set
                       rule: has(self.remote) != has(self.server)
                   cron:

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"flag"
 	"fmt"
@@ -523,6 +524,13 @@ func runCycleWithSourceCore(ctx context.Context, cl client.Client, key types.Nam
 		}
 	}
 
+	// Create child beads from finished Tasks' proposals, once per Task.
+	if creator, ok := src.(source.ChildCreator); ok {
+		if err := createChildBeads(ctx, cl, &ts, creator, existingTaskMap); err != nil {
+			createErrs = append(createErrs, err)
+		}
+	}
+
 	// Update status in a single batch
 	if err := cl.Get(ctx, key, &ts); err != nil {
 		return fmt.Errorf("re-fetching TaskSpawner for status update: %w", err)
@@ -973,6 +981,22 @@ func buildSourceWithProxy(ctx context.Context, ts *kelos.TaskSpawner, owner, rep
 				Client:  httpClient,
 			}
 		}
+
+		// Creating children writes beads, so like closing it needs the claim
+		// actor (only beads this spawner claimed may be split) and server mode.
+		if cc := beads.CreateChildren; cc != nil {
+			if beads.Claim == nil || beads.Claim.Actor == "" {
+				return nil, fmt.Errorf("when.beads.createChildren requires when.beads.claim.actor")
+			}
+			if beads.Server == nil {
+				return nil, fmt.Errorf("when.beads.createChildren requires when.beads.server")
+			}
+			maxChildren := 0
+			if cc.MaxChildren != nil {
+				maxChildren = int(*cc.MaxChildren)
+			}
+			src.CreateChildren = &source.BeadsCreateChildren{MaxChildren: maxChildren, Labels: cc.Labels}
+		}
 		return src, nil
 	}
 
@@ -1061,6 +1085,80 @@ func parsePollInterval(s string) time.Duration {
 // check, so a Task whose answer cannot change is not examined again. The value
 // is "<action>: <reason>" and the reason is written by the source from fixed text.
 const beadCloseAnnotation = "kelos.dev/bead-close"
+
+// beadChildrenAnnotation records, on a Task, the final outcome of the
+// child-bead creation check, so a Task is examined for a proposal once.
+const beadChildrenAnnotation = "kelos.dev/bead-children"
+
+// createChildBeads offers each Succeeded, not yet decided Task of a
+// beads-sourced spawner to the source, which creates the child beads its final
+// message proposes. The proposal is the base64 "response: " line the Task
+// recorded in status.outputs.
+func createChildBeads(ctx context.Context, cl client.Client, ts *kelos.TaskSpawner, creator source.ChildCreator, tasks map[string]*kelos.Task) error {
+	log := ctrl.Log.WithName("spawner")
+
+	var eligible []*kelos.Task
+	for _, t := range tasks {
+		if t.Status.Phase != kelos.TaskPhaseSucceeded {
+			continue
+		}
+		if _, decided := t.Annotations[beadChildrenAnnotation]; decided {
+			continue
+		}
+		eligible = append(eligible, t)
+	}
+	sort.Slice(eligible, func(i, j int) bool {
+		a, b := eligible[i], eligible[j]
+		if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
+			return a.CreationTimestamp.Before(&b.CreationTimestamp)
+		}
+		return a.Name < b.Name
+	})
+
+	var candidates []source.ChildCandidate
+	byKey := make(map[string]*kelos.Task, len(eligible))
+	for _, t := range eligible {
+		var response string
+		for _, o := range t.Status.Outputs {
+			if v, ok := strings.CutPrefix(o, "response: "); ok {
+				if raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(v)); err == nil {
+					response = string(raw)
+				}
+			}
+		}
+		beadID, _ := strings.CutPrefix(t.Name, ts.Name+"-")
+		candidates = append(candidates, source.ChildCandidate{Key: t.Name, ParentID: beadID, Response: response})
+		byKey[t.Name] = t
+	}
+
+	var errs []error
+	for _, o := range creator.CreateChildBeads(ctx, candidates) {
+		if o.Err != nil {
+			log.Error(o.Err, "Creating child beads", "task", o.Key, "bead", o.ParentID, "reason", o.Reason)
+			errs = append(errs, fmt.Errorf("bead %s: %s: %w", o.ParentID, o.Reason, o.Err))
+		} else {
+			log.Info("Child-bead decision", "task", o.Key, "bead", o.ParentID, "action", o.Action, "reason", o.Reason, "final", o.Terminal)
+		}
+		// A terminal outcome is recorded even when it is an error: the parent is
+		// already marked, so retrying could never create a second chain.
+		if !o.Terminal {
+			continue
+		}
+		task := byKey[o.Key]
+		if task == nil {
+			continue
+		}
+		patch := client.MergeFrom(task.DeepCopy())
+		if task.Annotations == nil {
+			task.Annotations = map[string]string{}
+		}
+		task.Annotations[beadChildrenAnnotation] = o.Action + ": " + o.Reason
+		if err := cl.Patch(ctx, task, patch); err != nil {
+			errs = append(errs, fmt.Errorf("recording child-bead outcome on Task %s: %w", task.Name, err))
+		}
+	}
+	return errors.Join(errs...)
+}
 
 // closeMergedBeads offers each finished, not yet decided Task of a beads-sourced
 // spawner to the source's close-on-merge check, then records terminal outcomes

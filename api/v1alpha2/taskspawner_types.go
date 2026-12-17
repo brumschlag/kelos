@@ -464,6 +464,7 @@ type Jira struct {
 // Exactly one of remote (clone the hub and pull) or server (query the hub's
 // SQL server directly, with no local copy) must be set.
 // +kubebuilder:validation:XValidation:rule="!has(self.closeOnMerge) || has(self.claim)",message="closeOnMerge requires claim"
+// +kubebuilder:validation:XValidation:rule="!has(self.createChildren) || (has(self.claim) && has(self.server))",message="createChildren requires claim and server"
 // +kubebuilder:validation:XValidation:rule="has(self.remote) != has(self.server)",message="exactly one of remote or server must be set"
 type Beads struct {
 	// Remote is the Dolt remote URL of the beads hub
@@ -521,10 +522,42 @@ type Beads struct {
 	// +optional
 	CloseOnMerge *BeadsCloseOnMerge `json:"closeOnMerge,omitempty"`
 
+	// CreateChildren makes the spawner create child beads from a proposal in a
+	// finished Task's final message. It requires claim and server, and only acts
+	// on beads claimed by claim.actor. When omitted, the spawner never creates
+	// beads.
+	// +optional
+	CreateChildren *BeadsCreateChildren `json:"createChildren,omitempty"`
+
 	// PollInterval is how often this source is polled (e.g., "30s", "5m").
 	// When empty, a default of 5m is used.
 	// +optional
 	PollInterval string `json:"pollInterval,omitempty"`
+}
+
+// BeadsCreateChildren configures creating child beads from a Task's proposal.
+// The final message of a finished Task may carry one block between the lines
+// KELOS-CHILDREN-BEGIN and KELOS-CHILDREN-END holding
+// {"children":[{"title":"...","description":"..."}]}. The spawner creates one
+// child bead per entry under the Task's bead, as a chain (each stage depends on
+// the one before it), labelled with labels plus "kelos-child". Nothing else in
+// the proposal is used: it cannot choose labels, types, parents or priorities.
+// The parent is marked "kelos-split" before the first child is created, so a
+// bead is split at most once; a child may not split again; a half-made split
+// labels the parent "needs-human".
+type BeadsCreateChildren struct {
+	// MaxChildren caps how many children one proposal may create. Defaults to 8.
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=20
+	MaxChildren *int32 `json:"maxChildren,omitempty"`
+
+	// Labels are put on every child bead (for example "kelos-ready" so the same
+	// spawner picks the children up).
+	// +optional
+	// +kubebuilder:validation:MaxItems=8
+	// +kubebuilder:validation:items:Pattern="^[A-Za-z0-9][A-Za-z0-9_.:-]*$"
+	Labels []string `json:"labels,omitempty"`
 }
 
 // BeadsServer addresses the Dolt SQL server of a beads hub.
