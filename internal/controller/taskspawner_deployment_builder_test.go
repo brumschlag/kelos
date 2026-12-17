@@ -3379,3 +3379,78 @@ func TestDeploymentBuilder_BeadsCloseOnMergeProjectsGitHubToken(t *testing.T) {
 		t.Errorf("secret ref = %+v", e.ValueFrom.SecretKeyRef)
 	}
 }
+
+func beadsEnvByName(deploy *appsv1.Deployment) map[string]corev1.EnvVar {
+	m := make(map[string]corev1.EnvVar)
+	for _, env := range deploy.Spec.Template.Spec.Containers[0].Env {
+		m[env.Name] = env
+	}
+	return m
+}
+
+func TestDeploymentBuilder_BeadsServerModeEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		port     int32
+		wantPort string
+	}{
+		{"explicit port", 3307, "3307"},
+		{"default port", 0, "3306"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := beadsSpawner()
+			ts.Spec.When.Beads.Remote = ""
+			ts.Spec.When.Beads.Server = &kelos.BeadsServer{Host: "dolt.dolt.svc.cluster.local", Port: tc.port}
+			envMap := beadsEnvByName(NewDeploymentBuilder().Build(ts, nil, false))
+
+			for name, want := range map[string]string{
+				"BEADS_DOLT_SERVER_MODE":     "1",
+				"BEADS_DOLT_SERVER_HOST":     "dolt.dolt.svc.cluster.local",
+				"BEADS_DOLT_SERVER_PORT":     tc.wantPort,
+				"BEADS_DOLT_SERVER_DATABASE": "beads",
+				"BEADS_DIR":                  BeadsWorkDir + "/.beads",
+				"BD_DISABLE_METRICS":         "1",
+				"BD_NON_INTERACTIVE":         "1",
+				"HOME":                       BeadsWorkDir,
+			} {
+				if got := envMap[name].Value; got != want {
+					t.Errorf("%s = %q, want %q", name, got, want)
+				}
+			}
+
+			user := envMap["BEADS_DOLT_SERVER_USER"]
+			if user.ValueFrom == nil || user.ValueFrom.SecretKeyRef == nil {
+				t.Fatal("BEADS_DOLT_SERVER_USER must come from a secret")
+			}
+			ref := user.ValueFrom.SecretKeyRef
+			if ref.Name != "dolt-creds" || ref.Key != "BEADS_DOLT_USER" {
+				t.Errorf("user ref = %s/%s, want dolt-creds/BEADS_DOLT_USER", ref.Name, ref.Key)
+			}
+			if ref.Optional != nil && *ref.Optional {
+				t.Error("the server-mode user must be required (the CLI default is root)")
+			}
+			if _, ok := envMap["BEADS_DOLT_USER"]; ok {
+				t.Error("BEADS_DOLT_USER is ignored by the CLI and must not be projected in server mode")
+			}
+			pw := envMap["BEADS_DOLT_PASSWORD"]
+			if pw.Value != "" || pw.ValueFrom == nil || pw.ValueFrom.SecretKeyRef == nil {
+				t.Error("BEADS_DOLT_PASSWORD must come from a secret, never a literal value")
+			}
+		})
+	}
+}
+
+func TestDeploymentBuilder_BeadsCloneModeHasNoServerEnv(t *testing.T) {
+	envMap := beadsEnvByName(NewDeploymentBuilder().Build(beadsSpawner(), nil, false))
+	for _, name := range []string{
+		"BEADS_DOLT_SERVER_MODE", "BEADS_DOLT_SERVER_HOST", "BEADS_DOLT_SERVER_PORT",
+		"BEADS_DOLT_SERVER_DATABASE", "BEADS_DOLT_SERVER_USER", "BEADS_DIR", "BD_DISABLE_METRICS",
+	} {
+		if _, ok := envMap[name]; ok {
+			t.Errorf("clone mode must not set %s", name)
+		}
+	}
+	if _, ok := envMap["BEADS_DOLT_USER"]; !ok {
+		t.Error("clone mode must still project BEADS_DOLT_USER")
+	}
+}

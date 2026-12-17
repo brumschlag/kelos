@@ -540,3 +540,176 @@ func TestBeadsClaimAcceptsChildIDs(t *testing.T) {
 		t.Fatalf("ClaimItem() error = %v", err)
 	}
 }
+
+func newBeadsServerSource(t *testing.T, cli *fakeCLI) *BeadsSource {
+	t.Helper()
+	s := newBeadsSource(t, cli, false)
+	t.Setenv(beadsServerUserEnv, "reader")
+	s.Remote = ""
+	s.ServerHost = "dolt.dolt.svc.cluster.local"
+	s.ServerPort = 3306
+	return s
+}
+
+func TestBeadsServerModeWritesMetadataAndRunsNoSync(t *testing.T) {
+	cli := &fakeCLI{output: map[string]string{"ready": readyJSON}}
+	s := newBeadsServerSource(t, cli)
+
+	items, err := s.Discover(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(items) != 2 {
+		t.Errorf("got %d items, want 2", len(items))
+	}
+
+	// The only CLI call is the read: no init, clone, pull or metrics command.
+	if len(cli.calls) != 1 || cli.calls[0][0] != "ready" {
+		t.Fatalf("calls = %v, want exactly one ready call", cli.calls)
+	}
+
+	path := filepath.Join(s.WorkDir, ".beads", "metadata.json")
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("reading metadata: %v", err)
+	}
+	want := `{"database":"beads.db","backend":"dolt","dolt_mode":"server","dolt_database":"beads"}` + "\n"
+	if string(got) != want {
+		t.Errorf("metadata.json =\n  %q\nwant\n  %q", got, want)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("metadata.json mode = %v, want 0600", perm)
+	}
+	if strings.Contains(string(got), "secret") || strings.Contains(string(got), "reader") {
+		t.Error("metadata.json must not contain credentials")
+	}
+}
+
+func TestBeadsServerModeBuildsReadyArgs(t *testing.T) {
+	cli := &fakeCLI{output: map[string]string{"ready": readyJSON}}
+	s := newBeadsServerSource(t, cli)
+	s.Labels = []string{"triaged"}
+	s.ExcludeLabels = []string{"blocked-ext"}
+	s.Limit = 25
+
+	if _, err := s.Discover(context.Background()); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	got := strings.Join(cli.call("ready"), " ")
+	want := "ready --json --readonly --sandbox --label triaged --exclude-label blocked-ext --limit 25"
+	if got != want {
+		t.Errorf("ready args =\n  %q\nwant\n  %q", got, want)
+	}
+}
+
+func TestBeadsServerModeRepeatedDiscoverIsStable(t *testing.T) {
+	cli := &fakeCLI{output: map[string]string{"ready": readyJSON}}
+	s := newBeadsServerSource(t, cli)
+	for i := 0; i < 3; i++ {
+		if _, err := s.Discover(context.Background()); err != nil {
+			t.Fatalf("cycle %d: %v", i, err)
+		}
+	}
+	for _, c := range cli.calls {
+		if c[0] != "ready" {
+			t.Errorf("unexpected CLI call %v", c)
+		}
+	}
+}
+
+func TestBeadsServerModeRequiresUser(t *testing.T) {
+	cli := &fakeCLI{output: map[string]string{"ready": readyJSON}}
+	s := newBeadsServerSource(t, cli)
+	t.Setenv(beadsServerUserEnv, "")
+
+	_, err := s.Discover(context.Background())
+	if err == nil || !strings.Contains(err.Error(), beadsServerUserEnv) {
+		t.Fatalf("error = %v, want one naming %s", err, beadsServerUserEnv)
+	}
+	if len(cli.calls) != 0 {
+		t.Errorf("expected no CLI calls, got %v", cli.calls)
+	}
+}
+
+func TestBeadsServerModeRequiresDatabase(t *testing.T) {
+	cli := &fakeCLI{output: map[string]string{"ready": readyJSON}}
+	s := newBeadsServerSource(t, cli)
+	s.Database = ""
+	if _, err := s.Discover(context.Background()); err == nil {
+		t.Fatal("expected an error for a missing database")
+	}
+}
+
+func TestBeadsServerModeRefusesClaim(t *testing.T) {
+	cli := &fakeCLI{}
+	s := newBeadsServerSource(t, cli)
+	s.Claim = &BeadsClaim{Actor: "kelos:example"}
+
+	err := s.ClaimItem(context.Background(), WorkItem{ID: "pain-16c090ee"})
+	if err == nil || !strings.Contains(err.Error(), "server mode") {
+		t.Fatalf("error = %v, want a server-mode refusal", err)
+	}
+	if len(cli.calls) != 0 {
+		t.Errorf("expected no CLI calls, got %v", cli.calls)
+	}
+}
+
+func TestBeadsServerModeRefusesCloseOnMerge(t *testing.T) {
+	cli := &fakeCLI{}
+	s := newBeadsServerSource(t, cli)
+	s.Claim = &BeadsClaim{Actor: "kelos:example"}
+	s.CloseOnMerge = &BeadsCloseOnMerge{Repo: "o/r"}
+
+	out := s.CloseMerged(context.Background(), []CloseCandidate{{Key: "t1", BeadID: "pain-16c090ee"}})
+	if len(out) != 1 || out[0].Action != CloseActionError || out[0].Err == nil ||
+		!strings.Contains(out[0].Err.Error(), "server mode") {
+		t.Fatalf("outcomes = %+v, want one server-mode error", out)
+	}
+	if len(cli.calls) != 0 {
+		t.Errorf("expected no CLI calls, got %v", cli.calls)
+	}
+}
+
+func TestBeadsCloneModeDoesNotWriteMetadataOrNeedServerUser(t *testing.T) {
+	cli := &fakeCLI{output: map[string]string{"ready": readyJSON}}
+	s := newBeadsSource(t, cli, false)
+	t.Setenv(beadsServerUserEnv, "")
+
+	if _, err := s.Discover(context.Background()); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cli.call("init") == nil {
+		t.Error("clone mode must still run init")
+	}
+	if _, err := os.Stat(filepath.Join(s.WorkDir, ".beads", "metadata.json")); err == nil {
+		t.Error("clone mode must not write metadata.json itself")
+	}
+}
+
+func TestBeadsCLIErrorsRedactCredentials(t *testing.T) {
+	cli := &fakeCLI{err: map[string]error{}}
+	s := newBeadsServerSource(t, cli)
+	t.Setenv("BEADS_DOLT_USER", "legacyuser")
+	orig := errors.New("bd ready: exit status 1: dial mysql reader:secret@tcp(dolt:3306)/beads: Access denied for user 'reader' legacyuser")
+	cli.err["ready"] = orig
+
+	_, err := s.Discover(context.Background())
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	for _, leaked := range []string{"secret", "reader", "legacyuser"} {
+		if strings.Contains(err.Error(), leaked) {
+			t.Errorf("error leaks %q: %v", leaked, err)
+		}
+	}
+	if !strings.Contains(err.Error(), "<redacted>:<redacted>@tcp(dolt:3306)") {
+		t.Errorf("error should keep non-secret context, got: %v", err)
+	}
+	if !errors.Is(err, orig) {
+		t.Error("redaction must preserve the wrapped error chain")
+	}
+}

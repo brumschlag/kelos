@@ -21,6 +21,13 @@ const (
 	// Dolt remote password from. The spawner Deployment projects it from the
 	// Secret named by when.beads.secretRef.
 	beadsPasswordEnv = "BEADS_DOLT_PASSWORD"
+
+	// beadsServerUserEnv is the variable the beads CLI reads the SQL user from
+	// in server mode. It is not BEADS_DOLT_USER, which the CLI ignores.
+	beadsServerUserEnv = "BEADS_DOLT_SERVER_USER"
+
+	// defaultBeadsServerPort is the Dolt SQL server (MySQL protocol) port.
+	defaultBeadsServerPort = 3306
 )
 
 // beadIDPattern is the shape of a bead ID: dash-separated lowercase
@@ -48,6 +55,18 @@ type BeadsSource struct {
 
 	// Database is the Dolt database name served by the remote.
 	Database string
+
+	// ServerHost, when set, switches the source to server mode: the CLI queries
+	// the hub's Dolt SQL server directly (host, port and user come from the
+	// BEADS_DOLT_SERVER_* environment the controller projects) instead of
+	// working on a local clone. Remote is then unused, nothing is cloned or
+	// pulled, and claiming and closing are refused because they write.
+	ServerHost string
+
+	// ServerPort is the SQL server port in server mode. Zero means 3306. The
+	// CLI reads the port from the environment; it is kept here for symmetry
+	// with the spec and for diagnostics.
+	ServerPort int32
 
 	// Prefix scopes discovery to one project's bead IDs within a shared hub.
 	// It is applied here rather than by the CLI: `bd ready` has no prefix
@@ -96,11 +115,46 @@ type beadsIssue struct {
 	Labels      []string `json:"labels"`
 }
 
+// serverMode reports whether the source reads over the SQL server.
+func (s *BeadsSource) serverMode() bool { return s.ServerHost != "" }
+
 func (s *BeadsSource) run(ctx context.Context, args ...string) ([]byte, error) {
+	var (
+		out []byte
+		err error
+	)
 	if s.Run != nil {
-		return s.Run(ctx, s.WorkDir, args...)
+		out, err = s.Run(ctx, s.WorkDir, args...)
+	} else {
+		out, err = runBeadsCLI(ctx, s.WorkDir, args...)
 	}
-	return runBeadsCLI(ctx, s.WorkDir, args...)
+	if err != nil {
+		// Every error leaving the CLI seam is scrubbed, including those from
+		// a replaced runner, so a credential can never reach a log line.
+		return out, redactedError{err}
+	}
+	return out, err
+}
+
+// redactedError reports its wrapped error's text with credentials removed,
+// while still unwrapping to the original for errors.Is/As.
+type redactedError struct{ err error }
+
+func (e redactedError) Error() string { return redactBeadsSecrets(e.err.Error()) }
+func (e redactedError) Unwrap() error { return e.err }
+
+// redactBeadsSecrets replaces every occurrence of the Dolt password and user
+// values from the environment with a placeholder, wherever they appear (a
+// SQL client may embed them in a DSN-like string). The values are never
+// logged themselves. The password goes first so a user that is a substring of
+// it cannot leave a fragment behind.
+func redactBeadsSecrets(text string) string {
+	for _, name := range []string{beadsPasswordEnv, beadsServerUserEnv, "BEADS_DOLT_USER"} {
+		if v := os.Getenv(name); v != "" {
+			text = strings.ReplaceAll(text, v, "<redacted>")
+		}
+	}
+	return text
 }
 
 // runBeadsCLI invokes the beads CLI in dir, surfacing stderr in the error so a
@@ -112,7 +166,7 @@ func runBeadsCLI(ctx context.Context, dir string, args ...string) ([]byte, error
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+		if msg := strings.TrimSpace(redactBeadsSecrets(stderr.String())); msg != "" {
 			return nil, fmt.Errorf("%s %s: %w: %s", beadsCLI, strings.Join(args, " "), err, msg)
 		}
 		return nil, fmt.Errorf("%s %s: %w", beadsCLI, strings.Join(args, " "), err)
@@ -126,6 +180,11 @@ func (s *BeadsSource) Discover(ctx context.Context) ([]WorkItem, error) {
 	// missing password is a configuration error, not a transient one.
 	if os.Getenv(beadsPasswordEnv) == "" {
 		return nil, fmt.Errorf("%s is not set: the Secret named by when.beads.secretRef must provide it", beadsPasswordEnv)
+	}
+	// Server mode has no default user worth having (the CLI would fall back to
+	// root), so a missing one is a configuration error too.
+	if s.serverMode() && os.Getenv(beadsServerUserEnv) == "" {
+		return nil, fmt.Errorf("%s is not set: in server mode the Secret named by when.beads.secretRef must provide BEADS_DOLT_USER", beadsServerUserEnv)
 	}
 	if s.WorkDir == "" {
 		return nil, fmt.Errorf("beads source requires a writable workDir")
@@ -211,6 +270,9 @@ func (s *BeadsSource) ClaimItem(ctx context.Context, item WorkItem) error {
 	if s.Claim == nil {
 		return nil
 	}
+	if s.serverMode() {
+		return fmt.Errorf("claiming is not supported in server mode: it needs a write-capable credential and a push path that server mode does not have")
+	}
 	if s.Claim.Actor == "" {
 		return fmt.Errorf("beads claim requires an actor")
 	}
@@ -232,6 +294,12 @@ func (s *BeadsSource) ClaimItem(ctx context.Context, item WorkItem) error {
 
 // sync clones the remote on first use and pulls on every later cycle.
 func (s *BeadsSource) sync(ctx context.Context) error {
+	if s.serverMode() {
+		// Nothing is cloned in server mode, so there is nothing to pull. The
+		// only local state is metadata.json; rewriting it is cheap and keeps
+		// a wiped workDir self-healing.
+		return s.setUpServer()
+	}
 	_, err := os.Stat(filepath.Join(s.WorkDir, ".beads"))
 	switch {
 	case err == nil:
@@ -276,5 +344,47 @@ func (s *BeadsSource) setUp(ctx context.Context) error {
 		return fmt.Errorf("disabling beads metrics: %w", err)
 	}
 
+	return nil
+}
+
+// beadsServerMetadata is the project marker the CLI looks for. In server mode
+// it is the only local file needed: host, port and user come from the
+// environment, and no credential is ever written to disk.
+type beadsServerMetadata struct {
+	Database     string `json:"database"`
+	Backend      string `json:"backend"`
+	DoltMode     string `json:"dolt_mode"`
+	DoltDatabase string `json:"dolt_database"`
+}
+
+// setUpServer writes WorkDir/.beads/metadata.json for server mode. It runs no
+// CLI command: `bd init` would run migrations and commit to the shared hub,
+// which a read-only user cannot (and must not) do.
+func (s *BeadsSource) setUpServer() error {
+	if s.Database == "" {
+		return fmt.Errorf("beads server mode requires a database")
+	}
+	data, err := json.Marshal(beadsServerMetadata{
+		Database:     "beads.db",
+		Backend:      "dolt",
+		DoltMode:     "server",
+		DoltDatabase: s.Database,
+	})
+	if err != nil {
+		return fmt.Errorf("encoding beads metadata: %w", err)
+	}
+	data = append(data, '\n')
+
+	dir := filepath.Join(s.WorkDir, ".beads")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return fmt.Errorf("creating beads directory %s: %w", dir, err)
+	}
+	path := filepath.Join(dir, "metadata.json")
+	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, data) {
+		return nil
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return fmt.Errorf("writing %s: %w", path, err)
+	}
 	return nil
 }

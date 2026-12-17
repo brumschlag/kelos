@@ -68004,13 +68004,14 @@ spec:
                       remote:
                         description: |-
                           Remote is the Dolt remote URL of the beads hub
-                          (e.g., "https://beads.example.com:50051/beads").
+                          (e.g., "https://beads.example.com:50051/beads"). Mutually exclusive
+                          with server.
                         pattern: ^https?://.+
                         type: string
                       secretRef:
                         description: |-
                           SecretRef references a Secret containing a "BEADS_DOLT_PASSWORD" key
-                          (required) and an optional "BEADS_DOLT_USER" key.
+                          (required) and an optional "BEADS_DOLT_USER" key (required with server).
                         properties:
                           name:
                             description: Name is the name of the secret.
@@ -68019,15 +68020,44 @@ spec:
                         required:
                         - name
                         type: object
+                      server:
+                        description: |-
+                          Server reads the hub through its Dolt SQL server (MySQL protocol)
+                          instead of cloning it. Nothing is copied locally, so there is nothing to
+                          pull; the Secret's user only needs SELECT on the database. The Secret
+                          must then provide "BEADS_DOLT_USER" (required, no default) as well as
+                          "BEADS_DOLT_PASSWORD". Mutually exclusive with remote.
+                        properties:
+                          host:
+                            description: |-
+                              Host is the DNS name or IP of the Dolt SQL server
+                              (e.g., "dolt.dolt.svc.cluster.local").
+                            minLength: 1
+                            pattern: ^[A-Za-z0-9._-]+$
+                            type: string
+                          port:
+                            default: 3306
+                            description: Port is the SQL server port. Defaults to
+                              3306.
+                            format: int32
+                            maximum: 65535
+                            minimum: 1
+                            type: integer
+                        required:
+                        - host
+                        type: object
                     required:
                     - database
                     - prefix
-                    - remote
                     - secretRef
                     type: object
                     x-kubernetes-validations:
                     - message: closeOnMerge requires claim
                       rule: '!has(self.closeOnMerge) || has(self.claim)'
+                    - message: exactly one of remote or server must be set
+                      rule: has(self.remote) != has(self.server)
+                    - message: claim and closeOnMerge are not supported with server
+                      rule: '!has(self.server) || (!has(self.claim) && !has(self.closeOnMerge))'
                   cron:
                     description: Cron triggers task spawning on a cron schedule.
                     properties:

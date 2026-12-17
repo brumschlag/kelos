@@ -461,13 +461,26 @@ type Jira struct {
 // namespace. The secret must contain a "BEADS_DOLT_PASSWORD" key, and may
 // contain a "BEADS_DOLT_USER" key (defaults to "sync").
 // Discovery is read-only unless claim is set.
+// Exactly one of remote (clone the hub and pull) or server (query the hub's
+// SQL server directly, with no local copy) must be set.
 // +kubebuilder:validation:XValidation:rule="!has(self.closeOnMerge) || has(self.claim)",message="closeOnMerge requires claim"
+// +kubebuilder:validation:XValidation:rule="has(self.remote) != has(self.server)",message="exactly one of remote or server must be set"
+// +kubebuilder:validation:XValidation:rule="!has(self.server) || (!has(self.claim) && !has(self.closeOnMerge))",message="claim and closeOnMerge are not supported with server"
 type Beads struct {
 	// Remote is the Dolt remote URL of the beads hub
-	// (e.g., "https://beads.example.com:50051/beads").
-	// +kubebuilder:validation:Required
+	// (e.g., "https://beads.example.com:50051/beads"). Mutually exclusive
+	// with server.
+	// +optional
 	// +kubebuilder:validation:Pattern="^https?://.+"
-	Remote string `json:"remote"`
+	Remote string `json:"remote,omitempty"`
+
+	// Server reads the hub through its Dolt SQL server (MySQL protocol)
+	// instead of cloning it. Nothing is copied locally, so there is nothing to
+	// pull; the Secret's user only needs SELECT on the database. The Secret
+	// must then provide "BEADS_DOLT_USER" (required, no default) as well as
+	// "BEADS_DOLT_PASSWORD". Mutually exclusive with remote.
+	// +optional
+	Server *BeadsServer `json:"server,omitempty"`
 
 	// Database is the Dolt database name served by the remote (e.g., "beads").
 	// +kubebuilder:validation:Required
@@ -479,7 +492,7 @@ type Beads struct {
 	Prefix string `json:"prefix"`
 
 	// SecretRef references a Secret containing a "BEADS_DOLT_PASSWORD" key
-	// (required) and an optional "BEADS_DOLT_USER" key.
+	// (required) and an optional "BEADS_DOLT_USER" key (required with server).
 	// +kubebuilder:validation:Required
 	SecretRef SecretReference `json:"secretRef"`
 
@@ -513,6 +526,23 @@ type Beads struct {
 	// When empty, a default of 5m is used.
 	// +optional
 	PollInterval string `json:"pollInterval,omitempty"`
+}
+
+// BeadsServer addresses the Dolt SQL server of a beads hub.
+type BeadsServer struct {
+	// Host is the DNS name or IP of the Dolt SQL server
+	// (e.g., "dolt.dolt.svc.cluster.local").
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:Pattern="^[A-Za-z0-9._-]+$"
+	Host string `json:"host"`
+
+	// Port is the SQL server port. Defaults to 3306.
+	// +optional
+	// +kubebuilder:default=3306
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	Port int32 `json:"port,omitempty"`
 }
 
 // BeadsCloseOnMerge configures closing a bead when its pull request merges.

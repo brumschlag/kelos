@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -244,26 +245,11 @@ func (b *DeploymentBuilder) buildPodParts(ts *kelos.TaskSpawner, workspace *kelo
 			MountPath: BeadsWorkDir,
 		})
 
-		// BEADS_DOLT_USER is optional: the CLI defaults it when the Secret
-		// carries only a password.
-		optional := true
 		envVars = append(envVars,
 			corev1.EnvVar{Name: "HOME", Value: BeadsWorkDir},
 			corev1.EnvVar{Name: "BEADS_WORKDIR", Value: BeadsWorkDir},
 			// Keep the CLI from prompting: a spawner has no terminal.
 			corev1.EnvVar{Name: "BD_NON_INTERACTIVE", Value: "1"},
-			corev1.EnvVar{
-				Name: "BEADS_DOLT_USER",
-				ValueFrom: &corev1.EnvVarSource{
-					SecretKeyRef: &corev1.SecretKeySelector{
-						LocalObjectReference: corev1.LocalObjectReference{
-							Name: beads.SecretRef.Name,
-						},
-						Key:      "BEADS_DOLT_USER",
-						Optional: &optional,
-					},
-				},
-			},
 			corev1.EnvVar{
 				Name: "BEADS_DOLT_PASSWORD",
 				ValueFrom: &corev1.EnvVarSource{
@@ -276,6 +262,42 @@ func (b *DeploymentBuilder) buildPodParts(ts *kelos.TaskSpawner, workspace *kelo
 				},
 			},
 		)
+
+		userRef := &corev1.SecretKeySelector{
+			LocalObjectReference: corev1.LocalObjectReference{Name: beads.SecretRef.Name},
+			Key:                  "BEADS_DOLT_USER",
+		}
+		if beads.Server != nil {
+			// Server mode: the CLI reads its SQL user from
+			// BEADS_DOLT_SERVER_USER (it ignores BEADS_DOLT_USER), and the
+			// user is required because the CLI's own default is root.
+			port := beads.Server.Port
+			if port == 0 {
+				port = 3306
+			}
+			envVars = append(envVars,
+				corev1.EnvVar{Name: "BEADS_DOLT_SERVER_MODE", Value: "1"},
+				corev1.EnvVar{Name: "BEADS_DOLT_SERVER_HOST", Value: beads.Server.Host},
+				corev1.EnvVar{Name: "BEADS_DOLT_SERVER_PORT", Value: strconv.Itoa(int(port))},
+				corev1.EnvVar{Name: "BEADS_DOLT_SERVER_DATABASE", Value: beads.Database},
+				corev1.EnvVar{Name: "BEADS_DIR", Value: BeadsWorkDir + "/.beads"},
+				// A spawner polls unattended; no usage telemetry.
+				corev1.EnvVar{Name: "BD_DISABLE_METRICS", Value: "1"},
+				corev1.EnvVar{
+					Name:      "BEADS_DOLT_SERVER_USER",
+					ValueFrom: &corev1.EnvVarSource{SecretKeyRef: userRef},
+				},
+			)
+		} else {
+			// BEADS_DOLT_USER is optional: the CLI defaults it when the
+			// Secret carries only a password.
+			optional := true
+			userRef.Optional = &optional
+			envVars = append(envVars, corev1.EnvVar{
+				Name:      "BEADS_DOLT_USER",
+				ValueFrom: &corev1.EnvVarSource{SecretKeyRef: userRef},
+			})
+		}
 	}
 
 	labels := map[string]string{
