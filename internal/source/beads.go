@@ -270,9 +270,6 @@ func (s *BeadsSource) ClaimItem(ctx context.Context, item WorkItem) error {
 	if s.Claim == nil {
 		return nil
 	}
-	if s.serverMode() {
-		return fmt.Errorf("claiming is not supported in server mode: it needs a write-capable credential and a push path that server mode does not have")
-	}
 	if s.Claim.Actor == "" {
 		return fmt.Errorf("beads claim requires an actor")
 	}
@@ -285,6 +282,12 @@ func (s *BeadsSource) ClaimItem(ctx context.Context, item WorkItem) error {
 
 	if _, err := s.run(ctx, "update", item.ID, "--claim", "--actor", s.Claim.Actor); err != nil {
 		return fmt.Errorf("claiming bead %s: %w", item.ID, err)
+	}
+	if s.serverMode() {
+		// The CLI wrote straight to the hub's SQL server and committed there,
+		// so there is no local clone to push. The Secret's user needs write
+		// access (INSERT/UPDATE) on the database for this to succeed.
+		return nil
 	}
 	if _, err := s.run(ctx, "dolt", "push"); err != nil {
 		return fmt.Errorf("pushing claim of bead %s: %w", item.ID, err)

@@ -644,33 +644,72 @@ func TestBeadsServerModeRequiresDatabase(t *testing.T) {
 	}
 }
 
-func TestBeadsServerModeRefusesClaim(t *testing.T) {
+func TestBeadsServerModeClaimsOnTheServerWithoutPush(t *testing.T) {
 	cli := &fakeCLI{}
 	s := newBeadsServerSource(t, cli)
 	s.Claim = &BeadsClaim{Actor: "kelos:example"}
 
+	if err := s.ClaimItem(context.Background(), WorkItem{ID: "pain-16c090ee"}); err != nil {
+		t.Fatalf("ClaimItem() error = %v", err)
+	}
+	c := cli.call("update")
+	if c == nil || strings.Join(c, " ") != "update pain-16c090ee --claim --actor kelos:example" {
+		t.Errorf("update call = %v, want a claim for the actor", c)
+	}
+	if cli.call("dolt") != nil {
+		t.Errorf("server mode writes to the SQL server and must not run dolt push, calls = %v", cli.calls)
+	}
+}
+
+func TestBeadsServerModeClaimFailureSurfaces(t *testing.T) {
+	cli := &fakeCLI{err: map[string]error{"update": errors.New("already claimed")}}
+	s := newBeadsServerSource(t, cli)
+	s.Claim = &BeadsClaim{Actor: "kelos:example"}
+
 	err := s.ClaimItem(context.Background(), WorkItem{ID: "pain-16c090ee"})
-	if err == nil || !strings.Contains(err.Error(), "server mode") {
-		t.Fatalf("error = %v, want a server-mode refusal", err)
+	if err == nil || !strings.Contains(err.Error(), "already claimed") {
+		t.Fatalf("error = %v, want the claim failure", err)
+	}
+}
+
+func TestBeadsServerModeClaimRequiresPassword(t *testing.T) {
+	cli := &fakeCLI{}
+	s := newBeadsServerSource(t, cli)
+	s.Claim = &BeadsClaim{Actor: "kelos:example"}
+	t.Setenv(beadsPasswordEnv, "")
+
+	if err := s.ClaimItem(context.Background(), WorkItem{ID: "pain-16c090ee"}); err == nil {
+		t.Fatal("expected an error without a password")
 	}
 	if len(cli.calls) != 0 {
 		t.Errorf("expected no CLI calls, got %v", cli.calls)
 	}
 }
 
-func TestBeadsServerModeRefusesCloseOnMerge(t *testing.T) {
-	cli := &fakeCLI{}
+func TestBeadsServerModeCloseOnMergeClosesWithoutPush(t *testing.T) {
+	cli := &fakeCLI{output: map[string]string{
+		"ready": readyJSON,
+		"show":  showJSON("pain-aaa", "in_progress", "kelos:example"),
+	}}
 	s := newBeadsServerSource(t, cli)
 	s.Claim = &BeadsClaim{Actor: "kelos:example"}
-	s.CloseOnMerge = &BeadsCloseOnMerge{Repo: "o/r"}
-
-	out := s.CloseMerged(context.Background(), []CloseCandidate{{Key: "t1", BeadID: "pain-16c090ee"}})
-	if len(out) != 1 || out[0].Action != CloseActionError || out[0].Err == nil ||
-		!strings.Contains(out[0].Err.Error(), "server mode") {
-		t.Fatalf("outcomes = %+v, want one server-mode error", out)
+	s.CloseOnMerge = &BeadsCloseOnMerge{Repo: "example-org/example-repo"}
+	s.PullRequests = &fakePRs{prs: map[int]PullRequest{7: mergedPR("Closes-bead: pain-aaa\n")}}
+	// A discovery cycle writes .beads/metadata.json, which the close path needs.
+	if _, err := s.Discover(context.Background()); err != nil {
+		t.Fatalf("Discover() error = %v", err)
 	}
-	if len(cli.calls) != 0 {
-		t.Errorf("expected no CLI calls, got %v", cli.calls)
+
+	out := s.CloseMerged(context.Background(), []CloseCandidate{candidate("pain-aaa")})
+
+	if len(out) != 1 || out[0].Action != CloseActionClosed || out[0].Err != nil {
+		t.Fatalf("outcome = %+v, want closed", out)
+	}
+	if cli.call("close") == nil {
+		t.Error("expected a close call")
+	}
+	if cli.call("dolt") != nil {
+		t.Errorf("server mode must not run dolt push, calls = %v", cli.calls)
 	}
 }
 

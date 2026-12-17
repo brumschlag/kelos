@@ -465,7 +465,6 @@ type Jira struct {
 // SQL server directly, with no local copy) must be set.
 // +kubebuilder:validation:XValidation:rule="!has(self.closeOnMerge) || has(self.claim)",message="closeOnMerge requires claim"
 // +kubebuilder:validation:XValidation:rule="has(self.remote) != has(self.server)",message="exactly one of remote or server must be set"
-// +kubebuilder:validation:XValidation:rule="!has(self.server) || (!has(self.claim) && !has(self.closeOnMerge))",message="claim and closeOnMerge are not supported with server"
 type Beads struct {
 	// Remote is the Dolt remote URL of the beads hub
 	// (e.g., "https://beads.example.com:50051/beads"). Mutually exclusive

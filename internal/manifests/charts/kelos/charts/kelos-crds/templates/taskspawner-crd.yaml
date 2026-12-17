@@ -22797,8 +22797,6 @@ spec:
                       rule: '!has(self.closeOnMerge) || has(self.claim)'
                     - message: exactly one of remote or server must be set
                       rule: has(self.remote) != has(self.server)
-                    - message: claim and closeOnMerge are not supported with server
-                      rule: '!has(self.server) || (!has(self.claim) && !has(self.closeOnMerge))'
                   cron:
                     description: Cron triggers task spawning on a cron schedule.
                     properties:
