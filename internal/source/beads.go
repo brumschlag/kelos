@@ -91,6 +91,9 @@ type BeadsSource struct {
 	// CloseOnMerge, when set, enables CloseMerged. Nil disables it.
 	CloseOnMerge *BeadsCloseOnMerge
 
+	// CreateChildren, when set, enables CreateChildBeads. Nil disables it.
+	CreateChildren *BeadsCreateChildren
+
 	// PullRequests looks up pull requests for CloseMerged.
 	PullRequests PullRequestGetter
 

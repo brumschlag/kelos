@@ -1764,6 +1764,9 @@ bundled skills. Reading an AgentConfig through `kelos.dev/v1alpha1` omits
 | `spec.when.beads.closeOnMerge.secretRef.name` | Secret with a `GITHUB_TOKEN` key that can read pull requests in `repo`; projected into the spawner pod only when `closeOnMerge` is set | Yes when `spec.when.beads.closeOnMerge` is set |
 | `spec.when.beads.closeOnMerge.apiBaseURL` | GitHub API base URL for GitHub Enterprise Server. Defaults to github.com | No |
 | `spec.when.beads.closeOnMerge.maxPerCycle` | Cap on how many finished Tasks are examined per cycle. Defaults to `20` | No |
+| `spec.when.beads.createChildren` | Enables creating child beads from a Task's proposal (see "Creating child beads" below). Requires `claim` and `server`; the Secret's user also needs INSERT and UPDATE | No |
+| `spec.when.beads.createChildren.maxChildren` | Cap on children per proposal, 1 to 20. Defaults to `8` | No |
+| `spec.when.beads.createChildren.labels` | Labels put on every child (for example `kelos-ready`, so this spawner picks the children up), up to 8 | No |
 | `spec.when.beads.pollInterval` | Per-source poll interval (e.g., `"30s"`, `"5m"`). Defaults to `5m` when omitted | No |
 | `spec.when.cron.schedule` | Cron schedule expression (e.g., `"0 * * * *"`) | Yes (when using cron) |
 | `spec.credentials[].name` | Unique name for a credential distributed by this TaskSpawner. The name is recorded in the `kelos.dev/spawner-credential` label on generated Tasks | Yes when `spec.credentials` is set |
@@ -1894,6 +1897,40 @@ comes from `status.outputs`, which the worker records with `gh pr list --head
 opened, or one already merged when the Task finished, is not recorded and its
 bead is not closed. Tell the agent to put `Closes-bead: {{.ID}}` in the pull
 request description.
+
+#### Creating child beads
+
+Set `spec.when.beads.createChildren` (which requires `claim` and `server`) to let
+a planning Task split a bead into a chain of stages, one pull request per stage.
+On every cycle the spawner looks at Succeeded Tasks it has not decided yet and
+decodes the `response: ` line in `status.outputs`, which is the Task's final
+message. The message may carry ONE block of the form
+
+```
+KELOS-CHILDREN-BEGIN
+{"children":[{"title":"Stage 1","description":"..."},{"title":"Stage 2","description":"..."}]}
+KELOS-CHILDREN-END
+```
+
+(each marker on its own line). The spawner then creates one child bead per
+entry under the Task's bead (`--parent`), stage N+1 depending on stage N, each
+labelled with `createChildren.labels` plus `kelos-child`. Only `title` and
+`description` are read; any other field makes the proposal invalid, so the
+agent cannot choose labels, types, parents or priorities. A proposal is refused,
+writing nothing, when it has no block or more than one, is not that JSON, has no
+children or more than `maxChildren`, or has an empty, dash-leading or over-long
+(200) title or an over-long (8000) description.
+
+The parent must be claimed by `claim.actor` and open. It is labelled
+`kelos-split` BEFORE the first child is created, so one bead is split at most
+once; a bead labelled `kelos-split` or `kelos-child` is never split (a child may
+not split again). If a write fails half way the parent is also labelled
+`needs-human` and nothing is retried. The outcome is recorded on the Task in the
+`kelos.dev/bead-children` annotation as `<action>: <reason>`. Only Succeeded
+Tasks are examined, once each; a retryable error (the parent could not be read)
+is tried again next cycle. Tell the agent the exact block format. The children
+carry the labels you configure, so with `kelos-ready` they are picked up
+automatically once unblocked, bounded by `maxConcurrency` and `maxTotalTasks`.
 
 Two consequences worth planning for:
 
