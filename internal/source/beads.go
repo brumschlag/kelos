@@ -119,10 +119,42 @@ type beadsIssue struct {
 func (s *BeadsSource) serverMode() bool { return s.ServerHost != "" }
 
 func (s *BeadsSource) run(ctx context.Context, args ...string) ([]byte, error) {
+	var (
+		out []byte
+		err error
+	)
 	if s.Run != nil {
-		return s.Run(ctx, s.WorkDir, args...)
+		out, err = s.Run(ctx, s.WorkDir, args...)
+	} else {
+		out, err = runBeadsCLI(ctx, s.WorkDir, args...)
 	}
-	return runBeadsCLI(ctx, s.WorkDir, args...)
+	if err != nil {
+		// Every error leaving the CLI seam is scrubbed, including those from
+		// a replaced runner, so a credential can never reach a log line.
+		return out, redactedError{err}
+	}
+	return out, err
+}
+
+// redactedError reports its wrapped error's text with credentials removed,
+// while still unwrapping to the original for errors.Is/As.
+type redactedError struct{ err error }
+
+func (e redactedError) Error() string { return redactBeadsSecrets(e.err.Error()) }
+func (e redactedError) Unwrap() error { return e.err }
+
+// redactBeadsSecrets replaces every occurrence of the Dolt password and user
+// values from the environment with a placeholder, wherever they appear (a
+// SQL client may embed them in a DSN-like string). The values are never
+// logged themselves. The password goes first so a user that is a substring of
+// it cannot leave a fragment behind.
+func redactBeadsSecrets(text string) string {
+	for _, name := range []string{beadsPasswordEnv, beadsServerUserEnv, "BEADS_DOLT_USER"} {
+		if v := os.Getenv(name); v != "" {
+			text = strings.ReplaceAll(text, v, "<redacted>")
+		}
+	}
+	return text
 }
 
 // runBeadsCLI invokes the beads CLI in dir, surfacing stderr in the error so a
@@ -134,7 +166,7 @@ func runBeadsCLI(ctx context.Context, dir string, args ...string) ([]byte, error
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+		if msg := strings.TrimSpace(redactBeadsSecrets(stderr.String())); msg != "" {
 			return nil, fmt.Errorf("%s %s: %w: %s", beadsCLI, strings.Join(args, " "), err, msg)
 		}
 		return nil, fmt.Errorf("%s %s: %w", beadsCLI, strings.Join(args, " "), err)

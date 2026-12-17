@@ -689,3 +689,27 @@ func TestBeadsCloneModeDoesNotWriteMetadataOrNeedServerUser(t *testing.T) {
 		t.Error("clone mode must not write metadata.json itself")
 	}
 }
+
+func TestBeadsCLIErrorsRedactCredentials(t *testing.T) {
+	cli := &fakeCLI{err: map[string]error{}}
+	s := newBeadsServerSource(t, cli)
+	t.Setenv("BEADS_DOLT_USER", "legacyuser")
+	orig := errors.New("bd ready: exit status 1: dial mysql reader:secret@tcp(dolt:3306)/beads: Access denied for user 'reader' legacyuser")
+	cli.err["ready"] = orig
+
+	_, err := s.Discover(context.Background())
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	for _, leaked := range []string{"secret", "reader", "legacyuser"} {
+		if strings.Contains(err.Error(), leaked) {
+			t.Errorf("error leaks %q: %v", leaked, err)
+		}
+	}
+	if !strings.Contains(err.Error(), "<redacted>:<redacted>@tcp(dolt:3306)") {
+		t.Errorf("error should keep non-secret context, got: %v", err)
+	}
+	if !errors.Is(err, orig) {
+		t.Error("redaction must preserve the wrapped error chain")
+	}
+}
